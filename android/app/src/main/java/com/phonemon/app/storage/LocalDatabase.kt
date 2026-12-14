@@ -1,0 +1,445 @@
+package com.phonemon.app.storage
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import com.phonemon.app.core.AppSessionRecord
+import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.MediaSessionRecord
+import com.phonemon.app.core.PipSessionRecord
+
+/**
+ * Buffers session records in local SQLite storage until the server accepts them.
+ */
+class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        setWriteAheadLoggingEnabled(true)
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE app_sessions (
+                id TEXT PRIMARY KEY,
+                package_name TEXT NOT NULL,
+                app_label TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE pip_sessions (
+                id TEXT PRIMARY KEY,
+                pip_package TEXT NOT NULL,
+                pip_app_label TEXT NOT NULL,
+                under_package TEXT NOT NULL,
+                under_app_label TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE media_sessions (
+                id TEXT PRIMARY KEY,
+                package_name TEXT NOT NULL,
+                app_label TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                screen_state TEXT NOT NULL,
+                audio_output TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        createHeartbeatsTable(db)
+        createIndexes(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createIndexes(db)
+        }
+        if (oldVersion < 3) {
+            createHeartbeatsTable(db)
+            createHeartbeatIndexes(db)
+        }
+    }
+
+    private fun createHeartbeatsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS heartbeats (
+                timestamp_ms INTEGER PRIMARY KEY,
+                usage_access_granted INTEGER NOT NULL,
+                notification_access_granted INTEGER NOT NULL,
+                accessibility_enabled INTEGER NOT NULL,
+                battery_opt_ignored INTEGER NOT NULL,
+                app_version TEXT NOT NULL,
+                android_sdk INTEGER NOT NULL,
+                device_model TEXT NOT NULL,
+                report_interval_minutes INTEGER NOT NULL DEFAULT 15,
+                source TEXT NOT NULL DEFAULT 'periodic',
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createHeartbeatIndexes(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_heartbeats_synced_ts ON heartbeats (synced, timestamp_ms)"
+        )
+    }
+
+    private fun createIndexes(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_app_sessions_synced_start ON app_sessions (synced, start_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_app_sessions_synced_end ON app_sessions (synced, end_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_pip_sessions_synced_start ON pip_sessions (synced, start_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_pip_sessions_synced_end ON pip_sessions (synced, end_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_media_sessions_synced_start ON media_sessions (synced, start_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_media_sessions_synced_end ON media_sessions (synced, end_ms)"
+        )
+        createHeartbeatIndexes(db)
+    }
+
+    @Synchronized
+    fun insertAppSessions(sessions: List<AppSessionRecord>) {
+        if (sessions.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (s in sessions) {
+                val cv = ContentValues().apply {
+                    put("id", s.id)
+                    put("package_name", s.packageName)
+                    put("app_label", s.appLabel)
+                    put("start_ms", s.startMs)
+                    put("end_ms", s.endMs)
+                    put("category", s.category)
+                    put("synced", 0)
+                }
+                db.insertWithOnConflict("app_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            pruneExcessUnsynced(db, "app_sessions")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun insertPipSession(s: PipSessionRecord) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("id", s.id)
+                put("pip_package", s.pipPackage)
+                put("pip_app_label", s.pipAppLabel)
+                put("under_package", s.underPackage)
+                put("under_app_label", s.underAppLabel)
+                put("start_ms", s.startMs)
+                put("end_ms", s.endMs)
+                put("source", s.source)
+                put("synced", 0)
+            }
+            db.insertWithOnConflict("pip_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            pruneExcessUnsynced(db, "pip_sessions")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun insertMediaSessions(sessions: List<MediaSessionRecord>) {
+        if (sessions.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (s in sessions) {
+                val cv = ContentValues().apply {
+                    put("id", s.id)
+                    put("package_name", s.packageName)
+                    put("app_label", s.appLabel)
+                    put("start_ms", s.startMs)
+                    put("end_ms", s.endMs)
+                    put("screen_state", s.screenState)
+                    put("audio_output", s.audioOutput)
+                    put("synced", 0)
+                }
+                db.insertWithOnConflict("media_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            pruneExcessUnsynced(db, "media_sessions")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun getPendingAppSessions(limit: Int = 2000): List<AppSessionRecord> {
+        val out = mutableListOf<AppSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    AppSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        category = c.getString(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun getPendingPipSessions(limit: Int = 1000): List<PipSessionRecord> {
+        val out = mutableListOf<PipSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    PipSessionRecord(
+                        id = c.getString(0),
+                        pipPackage = c.getString(1),
+                        pipAppLabel = c.getString(2),
+                        underPackage = c.getString(3),
+                        underAppLabel = c.getString(4),
+                        startMs = c.getLong(5),
+                        endMs = c.getLong(6),
+                        source = c.getString(7)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun getPendingMediaSessions(limit: Int = 1000): List<MediaSessionRecord> {
+        val out = mutableListOf<MediaSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output FROM media_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    MediaSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        screenState = c.getString(5),
+                        audioOutput = c.getString(6)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun insertHeartbeat(hb: HeartbeatRecord) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("timestamp_ms", hb.timestampMs)
+                put("usage_access_granted", if (hb.usageAccessGranted) 1 else 0)
+                put("notification_access_granted", if (hb.notificationAccessGranted) 1 else 0)
+                put("accessibility_enabled", if (hb.accessibilityEnabled) 1 else 0)
+                put("battery_opt_ignored", if (hb.batteryOptIgnored) 1 else 0)
+                put("app_version", hb.appVersion)
+                put("android_sdk", hb.androidSdk)
+                put("device_model", hb.deviceModel)
+                put("report_interval_minutes", hb.reportIntervalMinutes)
+                put("source", hb.source)
+                put("synced", 0)
+            }
+            db.insertWithOnConflict("heartbeats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            pruneExcessUnsyncedHeartbeats(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun getPendingHeartbeats(limit: Int = 500): List<HeartbeatRecord> {
+        val out = mutableListOf<HeartbeatRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT timestamp_ms, usage_access_granted, notification_access_granted,
+                   accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+                   device_model, report_interval_minutes, source
+            FROM heartbeats
+            WHERE synced = 0
+            ORDER BY timestamp_ms ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    HeartbeatRecord(
+                        timestampMs = c.getLong(0),
+                        usageAccessGranted = c.getInt(1) != 0,
+                        notificationAccessGranted = c.getInt(2) != 0,
+                        accessibilityEnabled = c.getInt(3) != 0,
+                        batteryOptIgnored = c.getInt(4) != 0,
+                        appVersion = c.getString(5),
+                        androidSdk = c.getInt(6),
+                        deviceModel = c.getString(7),
+                        reportIntervalMinutes = c.getInt(8),
+                        source = c.getString(9)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun markSyncedAndPrune(
+        appIds: List<String>,
+        pipIds: List<String>,
+        mediaIds: List<String>,
+        heartbeatTimestamps: List<Long> = emptyList(),
+        retainAfterMs: Long
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            markTableSynced(db, "app_sessions", appIds)
+            markTableSynced(db, "pip_sessions", pipIds)
+            markTableSynced(db, "media_sessions", mediaIds)
+            markHeartbeatsSynced(db, heartbeatTimestamps)
+
+            // Delete synced rows older than retainAfterMs to bound local storage.
+            val args = arrayOf(retainAfterMs.toString())
+            db.delete("app_sessions", "synced = 1 AND end_ms < ?", args)
+            db.delete("pip_sessions", "synced = 1 AND end_ms < ?", args)
+            db.delete("media_sessions", "synced = 1 AND end_ms < ?", args)
+            db.delete("heartbeats", "synced = 1 AND timestamp_ms < ?", args)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun pendingCount(): Int {
+        var total = 0
+        for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "heartbeats")) {
+            readableDatabase.rawQuery("SELECT COUNT(*) FROM $table WHERE synced = 0", null).use { c ->
+                if (c.moveToFirst()) total += c.getInt(0)
+            }
+        }
+        return total
+    }
+
+    private fun markHeartbeatsSynced(db: SQLiteDatabase, timestamps: List<Long>) {
+        if (timestamps.isEmpty()) return
+        val cv = ContentValues().apply { put("synced", 1) }
+        for (chunk in timestamps.chunked(UPDATE_CHUNK_SIZE)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.update("heartbeats", cv, "timestamp_ms IN ($placeholders)", chunk.map { it.toString() }.toTypedArray())
+        }
+    }
+
+    private fun pruneExcessUnsyncedHeartbeats(db: SQLiteDatabase) {
+        val unsyncedCount = db.rawQuery(
+            "SELECT COUNT(*) FROM heartbeats WHERE synced = 0",
+            null
+        ).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val excess = unsyncedCount - MAX_UNSYNCED_ROWS_PER_TABLE
+        if (excess <= 0) return
+        // Delete oldest unsynced heartbeats to cap disk usage during extended offline periods.
+        db.execSQL(
+            """
+            DELETE FROM heartbeats
+            WHERE timestamp_ms IN (
+                SELECT timestamp_ms FROM heartbeats
+                WHERE synced = 0
+                ORDER BY timestamp_ms ASC
+                LIMIT ?
+            )
+            """.trimIndent(),
+            arrayOf(excess)
+        )
+    }
+
+    private fun markTableSynced(db: SQLiteDatabase, table: String, ids: List<String>) {
+        if (ids.isEmpty()) return
+        val cv = ContentValues().apply { put("synced", 1) }
+        for (chunk in ids.chunked(UPDATE_CHUNK_SIZE)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.update(table, cv, "id IN ($placeholders)", chunk.toTypedArray())
+        }
+    }
+
+    private fun pruneExcessUnsynced(db: SQLiteDatabase, table: String) {
+        val unsyncedCount = db.rawQuery(
+            "SELECT COUNT(*) FROM $table WHERE synced = 0",
+            null
+        ).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val excess = unsyncedCount - MAX_UNSYNCED_ROWS_PER_TABLE
+        if (excess <= 0) return
+        // Delete oldest unsynced rows to cap disk usage during extended offline periods.
+        db.execSQL(
+            """
+            DELETE FROM $table
+            WHERE id IN (
+                SELECT id FROM $table
+                WHERE synced = 0
+                ORDER BY start_ms ASC
+                LIMIT ?
+            )
+            """.trimIndent(),
+            arrayOf(excess)
+        )
+    }
+
+    companion object {
+        private const val DB_NAME = "phonemon_local.db"
+        private const val DB_VERSION = 3
+        private const val UPDATE_CHUNK_SIZE = 500
+        private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
+    }
+}

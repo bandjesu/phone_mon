@@ -1,0 +1,39 @@
+# Private keys, certificates, and keystores
+certs/
+*.key
+*.p12
+*.pfx
+*.pem
+*.crt
+*.csr
+*.srl
+*.jks
+*.keystore
+
+# Runtime databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# Go build outputs and test artifacts
+phonemon-server
+*.out
+*.test
+
+# Android / Gradle build outputs and local config
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE and OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+CDPATH=""
+
+# Run Go tests with the race detector, Android unit tests, and server smoke tests.
+
+ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "=== 1. Go unit and mTLS integration tests (-race) ==="
+(
+  cd -- "$ROOT_DIR/server"
+  go test -race -count=1 -v ./...
+)
+
+echo "=== 2. Android unit and mTLS tests ==="
+if [[ -x "$ROOT_DIR/android/gradlew" ]]; then
+  (
+    cd -- "$ROOT_DIR/android"
+    ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}" ./gradlew testDebugUnitTest --no-daemon
+  )
+else
+  echo "Skipping Android tests: gradlew not found."
+fi
+
+echo "=== 3. Live server smoke test ==="
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  if [[ -n "${SERVER_PID:-}" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf -- "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM HUP
+
+(
+  cd -- "$ROOT_DIR/server"
+  CGO_ENABLED=0 go build -o "$TMP_DIR/phonemon-server" ./cmd/phonemon-server
+)
+
+"$TMP_DIR/phonemon-server" \
+  -listen 127.0.0.1:18991 \
+  -db "$TMP_DIR/test.db" \
+  -ingest-prefix /ingest/v1 \
+  -require-cert-header \
+  -require-device-sig=false \
+  >"$TMP_DIR/server.log" 2>&1 &
+SERVER_PID=$!
+
+READY=0
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:18991/ >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ "$READY" -ne 1 ]]; then
+  echo "Error: Server did not become ready in time." >&2
+  cat "$TMP_DIR/server.log" >&2 || true
+  exit 1
+fi
+
+# Reject unauthenticated ingest ping (401).
+CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18991/ingest/v1/ping)"
+if [[ "$CODE" != "401" ]]; then
+  echo "Error: Expected 401 without cert header, got $CODE." >&2
+  exit 1
+fi
+
+# Accept authenticated ingest report (200).
+curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Cert-CN: smoke-phone' \
+  -d '{
+    "batch_id":"smoke-1",
+    "device_id":"smoke-dev",
+    "device_label":"Smoke Phone",
+    "sent_at_ms":1700000300000,
+    "app_sessions":[{"id":"a1","package_name":"com.whatsapp","app_label":"WhatsApp","start_ms":1700000000000,"end_ms":1700000300000,"category":"foreground"}],
+    "pip_sessions":[{"id":"p1","pip_package":"com.netflix.mediaclient","pip_app_label":"Netflix","under_package":"com.whatsapp","under_app_label":"WhatsApp","start_ms":1700000060000,"end_ms":1700000180000,"source":"accessibility"}],
+    "media_sessions":[{"id":"m1","package_name":"com.spotify.music","app_label":"Spotify","start_ms":1700000000000,"end_ms":1700000300000,"screen_state":"locked","audio_output":"earphones_bt"}]
+  }' | grep -q '"accepted"'
+
+# Reject cross-device spoof from a different client certificate (403).
+SPOOF_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18991/ingest/v1/report \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Cert-CN: other-phone' \
+  -d '{
+    "batch_id":"smoke-spoof-1",
+    "device_id":"smoke-dev",
+    "device_label":"Spoofed Phone",
+    "sent_at_ms":1700000360000
+  }')"
+if [[ "$SPOOF_CODE" != "403" ]]; then
+  echo "Error: Expected 403 for cross-device spoof, got $SPOOF_CODE." >&2
+  exit 1
+fi
+
+# Check that dashboard timeline returns exact totals.
+curl -fsS 'http://127.0.0.1:18991/api/v1/timeline?device_id=smoke-dev&start_ms=1700000000000&end_ms=1700000300000&bucket_minutes=5' \
+  | grep -q '"total_pip_ms":120000'
+
+# Create a profile, assign the device, and query the combined profile timeline.
+curl -fsS -X POST http://127.0.0.1:18991/api/v1/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{"profile_id":"alex","display_name":"Alex"}' | grep -q '"saved"'
+curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/profile \
+  -H 'Content-Type: application/json' \
+  -d '{"device_id":"smoke-dev","profile_id":"alex"}' | grep -q '"assigned"'
+curl -fsS 'http://127.0.0.1:18991/api/v1/timeline?profile_id=alex&start_ms=1700000000000&end_ms=1700000300000&bucket_minutes=5' \
+  | grep -q '"total_pip_ms":120000'
+
+echo "ALL TESTS PASSED."

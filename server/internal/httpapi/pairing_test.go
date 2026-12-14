@@ -1,0 +1,235 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"phone_mon/server/internal/deviceauth"
+	"phone_mon/server/internal/httpapi"
+	"phone_mon/server/internal/model"
+	"phone_mon/server/internal/storage"
+)
+
+func TestCryptographicPairingAndAntiTamperEnforcement(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "pair.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	startPairing := func(deviceID string) string {
+		raw, err := json.Marshal(map[string]string{"device_id": deviceID})
+		if err != nil {
+			t.Fatalf("marshal start pairing: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("start pairing failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			PairingToken string `json:"pairing_token"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode pairing token: %v", err)
+		}
+		return out.PairingToken
+	}
+
+	genKey := func() (*ecdsa.PrivateKey, []byte) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate ECDSA P-256 key: %v", err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+		if err != nil {
+			t.Fatalf("marshal SPKI: %v", err)
+		}
+		return priv, spki
+	}
+
+	sign := func(priv *ecdsa.PrivateKey, payload []byte) string {
+		digest := sha256.Sum256(payload)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return base64.StdEncoding.EncodeToString(sig)
+	}
+
+	pairWith := func(token, deviceID, certCN string, priv *ecdsa.PrivateKey, spki []byte) *httptest.ResponseRecorder {
+		tokHash := deviceauth.HashToken(token)
+		spkiHash := deviceauth.SHA256Hex(spki)
+		canonical := deviceauth.CanonicalPairPayload(deviceID, tokHash, nowMs, spkiHash)
+		body, err := json.Marshal(model.PairRequest{
+			PairingToken:     token,
+			DeviceID:         deviceID,
+			DeviceLabel:      "Kid Pixel",
+			PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spki),
+			HardwareBacked:   true,
+			TimestampMs:      nowMs,
+			SignatureB64:     sign(priv, canonical),
+		})
+		if err != nil {
+			t.Fatalf("marshal pair request: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", certCN)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	sendSignedReport := func(batch model.ReportBatch, certCN string, priv *ecdsa.PrivateKey, tsMs int64, seq uint64, tamperBody bool) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			t.Fatalf("marshal batch: %v", err)
+		}
+		canonical := deviceauth.CanonicalRequestPayload("POST", "/ingest/v1/report", batch.DeviceID, tsMs, seq, deviceauth.SHA256Hex(raw))
+		sigB64 := sign(priv, canonical)
+		wireBody := raw
+		if tamperBody {
+			wireBody = append(append([]byte{}, raw...), ' ')
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(wireBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", certCN)
+		req.Header.Set("X-PhoneMon-Device-Id", batch.DeviceID)
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(tsMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", sigB64)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	realPriv, realSPKI := genKey()
+	fakePriv, fakeSPKI := genKey()
+
+	// 1. Unsigned report must fail with 401 when RequireDeviceSig is true.
+	unsignedRaw, err := json.Marshal(model.ReportBatch{BatchID: "u1", DeviceID: "kid-pixel", SentAtMs: nowMs})
+	if err != nil {
+		t.Fatalf("marshal unsigned: %v", err)
+	}
+	uReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(unsignedRaw))
+	uReq.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
+	uRec := httptest.NewRecorder()
+	h.ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned report, got %d", uRec.Code)
+	}
+
+	// 2. Pair legitimate hardware key with one-time token.
+	token1 := startPairing("kid-pixel")
+	if rec := pairWith(token1, "kid-pixel", "kid-pixel-cn", realPriv, realSPKI); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on pairing, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Reusing the consumed token fails with 401.
+	if rec := pairWith(token1, "other-dev", "other-cn", fakePriv, fakeSPKI); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 reusing token, got %d", rec.Code)
+	}
+
+	// 4. Attempting to re-pair an already paired device fails with 409 even with a new token.
+	token2 := startPairing("kid-pixel")
+	if rec := pairWith(token2, "kid-pixel", "kid-pixel-cn", fakePriv, fakeSPKI); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 re-pairing already paired device, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Valid signed report (seq=1) succeeds.
+	b1 := model.ReportBatch{BatchID: "b1", DeviceID: "kid-pixel", SentAtMs: nowMs}
+	if rec := sendSignedReport(b1, "kid-pixel-cn", realPriv, nowMs, 1, false); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid signed report, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Replaying seq=1 fails with 409 Conflict.
+	b2 := model.ReportBatch{BatchID: "b2", DeviceID: "kid-pixel", SentAtMs: nowMs}
+	if rec := sendSignedReport(b2, "kid-pixel-cn", realPriv, nowMs, 1, false); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on sequence replay, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Fake alternate app with different ECDSA key fails with 401.
+	if rec := sendSignedReport(b2, "kid-pixel-cn", fakePriv, nowMs, 2, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for alternate-app forged signature, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. 1-byte body tampering after signing fails with 401.
+	if rec := sendSignedReport(b2, "kid-pixel-cn", realPriv, nowMs, 2, true); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for tampered body, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Stale timestamp (>10m skew) fails with 401.
+	if rec := sendSignedReport(b2, "kid-pixel-cn", realPriv, nowMs-(11*60*1000), 2, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for stale timestamp, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Signed ping returns paired_verified=true.
+	pingCanonical := deviceauth.CanonicalRequestPayload("GET", "/ingest/v1/ping", "kid-pixel", nowMs, 2, deviceauth.SHA256Hex(nil))
+	pingReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pixel", nil)
+	pingReq.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
+	pingReq.Header.Set("X-PhoneMon-Device-Id", "kid-pixel")
+	pingReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	pingReq.Header.Set("X-PhoneMon-Seq", "2")
+	pingReq.Header.Set("X-PhoneMon-Signature", sign(realPriv, pingCanonical))
+	pingRec := httptest.NewRecorder()
+	h.ServeHTTP(pingRec, pingReq)
+	if pingRec.Code != http.StatusOK || !bytes.Contains(pingRec.Body.Bytes(), []byte(`"paired_verified":true`)) {
+		t.Fatalf("expected 200 paired_verified=true on signed ping, got %d: %s", pingRec.Code, pingRec.Body.String())
+	}
+
+	// 11. Tamper events API exposes the recorded forgery and replay alerts.
+	tamperReq := httptest.NewRequest(http.MethodGet, "/api/v1/tamper", nil)
+	tamperRec := httptest.NewRecorder()
+	h.ServeHTTP(tamperRec, tamperReq)
+	if tamperRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/tamper, got %d", tamperRec.Code)
+	}
+	var tamperResp struct {
+		Events []model.TamperEvent `json:"events"`
+	}
+	if err := json.Unmarshal(tamperRec.Body.Bytes(), &tamperResp); err != nil {
+		t.Fatalf("decode tamper events: %v", err)
+	}
+	if len(tamperResp.Events) < 4 {
+		t.Fatalf("expected at least 4 recorded tamper events, got %d", len(tamperResp.Events))
+	}
+
+	// 12. Parent unpairs device and re-pairing with token2 now succeeds.
+	unpairReq := httptest.NewRequest(http.MethodDelete, "/api/v1/devices/pairing?device_id=kid-pixel", nil)
+	unpairRec := httptest.NewRecorder()
+	h.ServeHTTP(unpairRec, unpairReq)
+	if unpairRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 unpairing device, got %d: %s", unpairRec.Code, unpairRec.Body.String())
+	}
+	if rec := pairWith(token2, "kid-pixel", "kid-pixel-cn", fakePriv, fakeSPKI); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 re-pairing after explicit unpair, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

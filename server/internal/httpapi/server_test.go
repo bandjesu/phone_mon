@@ -1,0 +1,590 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"phone_mon/server/internal/aggregate"
+	"phone_mon/server/internal/httpapi"
+	"phone_mon/server/internal/model"
+	"phone_mon/server/internal/storage"
+)
+
+func openTestStore(t *testing.T) *storage.SQLiteStore {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := storage.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close sqlite: %v", err)
+		}
+	})
+	return store
+}
+
+func TestIngestAndDashboardEndToEnd(t *testing.T) {
+	store := openTestStore(t)
+
+	fixedNow := time.UnixMilli(1700001000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/custom-ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return fixedNow },
+	})
+
+	// 1. Ping without client cert header must fail with 401.
+	req := httptest.NewRequest(http.MethodGet, "/custom-ingest/v1/ping", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without cert header, got %d", rec.Code)
+	}
+
+	// 2. Ping with client cert header succeeds.
+	req = httptest.NewRequest(http.MethodGet, "/custom-ingest/v1/ping", nil)
+	req.Header.Set("X-Client-Cert-CN", "kid-phone-cert")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with cert header, got %d", rec.Code)
+	}
+
+	// 3. Submit a report batch.
+	const base int64 = 1700000000000
+	batch := model.ReportBatch{
+		BatchID:     "b-100",
+		DeviceID:    "kid-pixel",
+		DeviceLabel: "Kid Pixel",
+		SentAtMs:    base + 600000,
+		AppSessions: []model.AppSession{
+			{ID: "a1", PackageName: "com.whatsapp", AppLabel: "WhatsApp", StartMs: base, EndMs: base + 300000, Category: "foreground"},
+		},
+		PipSessions: []model.PipSession{
+			{ID: "p1", PipPackage: "com.netflix.mediaclient", PipAppLabel: "Netflix", UnderPackage: "com.whatsapp", UnderAppLabel: "WhatsApp", StartMs: base + 60000, EndMs: base + 240000, Source: "accessibility"},
+		},
+		MediaSessions: []model.MediaSession{
+			{ID: "m1", PackageName: "com.spotify.music", AppLabel: "Spotify", StartMs: base + 300000, EndMs: base + 600000, ScreenState: "locked", AudioOutput: "earphones_bt"},
+		},
+		Heartbeat: &model.Heartbeat{
+			TimestampMs:               base + 600000,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			AppVersion:                "1.0.0",
+			AndroidSDK:                35,
+			DeviceModel:               "Pixel 7a",
+		},
+	}
+	payload, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+
+	postBatch := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/custom-ingest/v1/report", bytes.NewReader(payload))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Client-Cert-CN", "kid-phone-cert")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	w1 := postBatch()
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on first ingest, got %d: %s", w1.Code, w1.Body.String())
+	}
+	// Duplicate batch must be accepted idempotently.
+	w2 := postBatch()
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on duplicate ingest, got %d", w2.Code)
+	}
+	if !bytes.Contains(w2.Body.Bytes(), []byte(`"duplicate"`)) {
+		t.Fatalf("expected duplicate status, got %s", w2.Body.String())
+	}
+
+	// 4. Query devices.
+	devReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil)
+	devRec := httptest.NewRecorder()
+	h.ServeHTTP(devRec, devReq)
+	if devRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on devices, got %d", devRec.Code)
+	}
+	var devResp struct {
+		Devices []model.DeviceSummary `json:"devices"`
+	}
+	if err := json.Unmarshal(devRec.Body.Bytes(), &devResp); err != nil {
+		t.Fatalf("decode devices: %v", err)
+	}
+	if len(devResp.Devices) != 1 || devResp.Devices[0].ClientCertCN != "kid-phone-cert" {
+		t.Fatalf("unexpected devices: %+v", devResp.Devices)
+	}
+
+	// 5. Query timeline.
+	tlReq := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?device_id=kid-pixel&start_ms=1700000000000&end_ms=1700000600000&bucket_minutes=5", nil)
+	tlRec := httptest.NewRecorder()
+	h.ServeHTTP(tlRec, tlReq)
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on timeline, got %d: %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tl aggregate.TimelineSummary
+	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if tl.TotalForegroundMs != 300000 || tl.TotalPipMs != 180000 || tl.TotalLockedMediaMs != 300000 {
+		t.Fatalf("unexpected timeline totals: fg=%d pip=%d locked=%d", tl.TotalForegroundMs, tl.TotalPipMs, tl.TotalLockedMediaMs)
+	}
+}
+
+func TestDeviceOwnerMismatchReturnsForbidden(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(1700001000000) },
+	})
+
+	post := func(batchID, certHeader string) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(model.ReportBatch{
+			BatchID:  batchID,
+			DeviceID: "kid-pixel",
+			SentAtMs: 1700000300000,
+		})
+		if err != nil {
+			t.Fatalf("marshal batch: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", certHeader)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post("b-1", "kid-phone-1"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for initial owner, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	spoofRec := post("b-2", "other-phone")
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched owner, got %d: %s", spoofRec.Code, spoofRec.Body.String())
+	}
+	if !strings.Contains(spoofRec.Body.String(), "client certificate does not own device_id") {
+		t.Fatalf("unexpected error body: %s", spoofRec.Body.String())
+	}
+}
+
+func TestDuplicateCertHeaderReturnsBadRequest(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+	})
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/ingest/v1/ping"},
+		{http.MethodPost, "/ingest/v1/report"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Add("X-Client-Cert-CN", "phone-a")
+		req.Header.Add("X-Client-Cert-CN", "phone-b")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s: expected 400 for duplicate cert header, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+func TestMethodNotAllowedSetsAllowHeader(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: false,
+	})
+
+	cases := []struct {
+		method    string
+		path      string
+		wantAllow string
+	}{
+		{http.MethodPost, "/ingest/v1/ping", http.MethodGet},
+		{http.MethodGet, "/ingest/v1/report", http.MethodPost},
+		{http.MethodPost, "/api/v1/devices", http.MethodGet},
+		{http.MethodPost, "/api/v1/timeline", http.MethodGet},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: expected 405, got %d", tc.method, tc.path, rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+			t.Fatalf("%s %s: expected Allow=%q, got %q", tc.method, tc.path, tc.wantAllow, got)
+		}
+	}
+}
+
+func TestOversizedReportReturnsPayloadTooLarge(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+	})
+
+	t.Run("oversized first object", func(t *testing.T) {
+		body := `{"batch_id":"` + strings.Repeat("a", model.MaxBatchBytes+1024) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", strings.NewReader(body))
+		req.Header.Set("X-Client-Cert-CN", "kid-phone-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized trailing payload", func(t *testing.T) {
+		body := `{"batch_id":"b-1","device_id":"kid-1","sent_at_ms":1700000300000}` + strings.Repeat(" ", model.MaxBatchBytes+1024) + `{}`
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", strings.NewReader(body))
+		req.Header.Set("X-Client-Cert-CN", "kid-phone-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 on oversized trailing payload, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestTimelineRejectsInvalidDeviceID(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+	})
+
+	for _, id := range []string{"bad/id", "bad id", "../etc", strings.Repeat("a", 65)} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?start_ms=1700000000000&end_ms=1700000600000", nil)
+		q := req.URL.Query()
+		q.Set("device_id", id)
+		req.URL.RawQuery = q.Encode()
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("device_id=%q: expected 400, got %d: %s", id, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestSecurityAndCacheHeaders(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: false,
+	})
+
+	const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+
+	for _, path := range []string{"/ingest/v1/ping", "/api/v1/devices"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d", path, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+			t.Fatalf("%s: expected CSP %q, got %q", path, wantCSP, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s: expected Cache-Control=no-store, got %q", path, got)
+		}
+	}
+}
+
+func TestClientCertDNNormalization(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(1700001000000) },
+	})
+
+	for _, rawDN := range []string{"CN=kid-phone-1,O=Home", "/CN=kid-phone-1"} {
+		req := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping", nil)
+		req.Header.Set("X-Client-Cert-CN", rawDN)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("DN %q: expected 200, got %d", rawDN, rec.Code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("DN %q: decode ping: %v", rawDN, err)
+		}
+		if resp["client_cert_cn"] != "kid-phone-1" {
+			t.Fatalf("DN %q: expected normalized CN kid-phone-1, got %q", rawDN, resp["client_cert_cn"])
+		}
+	}
+
+	// Verify both DN formats map to the same normalized owner in storage.
+	post := func(batchID, rawDN string) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(model.ReportBatch{
+			BatchID:  batchID,
+			DeviceID: "kid-dev-dn",
+			SentAtMs: 1700000300000,
+		})
+		if err != nil {
+			t.Fatalf("marshal batch: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", rawDN)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post("dn-1", "CN=kid-phone-1,O=Home"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for RFC2253 DN, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("dn-2", "/CN=kid-phone-1"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for OpenSSL DN matching same CN, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProfilesAndCombinedTimelineAPI(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "profiles-api.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	const base int64 = 1700000000000
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(base + 300000) },
+	})
+
+	postJSON := func(path, certCN string, payload any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if certCN != "" {
+			req.Header.Set("X-Client-Cert-CN", certCN)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Phone uses WhatsApp [0..3m], Tablet uses YouTube [2..5m] -> overlapping union is 5m wall-clock.
+	if rec := postJSON("/ingest/v1/report", "alex-phone-cert", model.ReportBatch{
+		BatchID: "b-phone", DeviceID: "alex-phone", DeviceLabel: "Alex Phone", SentAtMs: base + 300000,
+		AppSessions: []model.AppSession{
+			{ID: "a1", PackageName: "com.whatsapp", AppLabel: "WhatsApp", StartMs: base, EndMs: base + 180000, Category: "foreground"},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("phone ingest failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON("/ingest/v1/report", "alex-tablet-cert", model.ReportBatch{
+		BatchID: "b-tablet", DeviceID: "alex-tablet", DeviceLabel: "Alex Tablet", SentAtMs: base + 300000,
+		AppSessions: []model.AppSession{
+			{ID: "a1", PackageName: "com.google.android.youtube", AppLabel: "YouTube", StartMs: base + 120000, EndMs: base + 300000, Category: "foreground"},
+		},
+		MediaSessions: []model.MediaSession{
+			{ID: "m1", PackageName: "com.spotify.music", AppLabel: "Spotify", StartMs: base + 180000, EndMs: base + 300000, ScreenState: "locked", AudioOutput: "earphones_bt"},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("tablet ingest failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Create profile and assign both devices.
+	if rec := postJSON("/api/v1/profiles", "", map[string]string{"profile_id": "alex", "display_name": "Alex"}); rec.Code != http.StatusOK {
+		t.Fatalf("create profile failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON("/api/v1/devices/profile", "", map[string]string{"device_id": "alex-phone", "profile_id": "alex"}); rec.Code != http.StatusOK {
+		t.Fatalf("assign phone failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON("/api/v1/devices/profile", "", map[string]string{"device_id": "alex-tablet", "profile_id": "alex"}); rec.Code != http.StatusOK {
+		t.Fatalf("assign tablet failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Query combined timeline for profile alex.
+	tlReq := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?profile_id=alex&start_ms=1700000000000&end_ms=1700000300000&bucket_minutes=5", nil)
+	tlRec := httptest.NewRecorder()
+	h.ServeHTTP(tlRec, tlReq)
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on profile timeline, got %d: %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tl aggregate.TimelineSummary
+	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode profile timeline: %v", err)
+	}
+	if tl.TotalForegroundMs != 300000 || tl.TotalLockedMediaMs != 120000 || len(tl.AppTotals) != 2 {
+		t.Fatalf("unexpected combined timeline: fg=%d locked=%d apps=%+v", tl.TotalForegroundMs, tl.TotalLockedMediaMs, tl.AppTotals)
+	}
+
+	// Querying with both device_id and profile_id returns 400.
+	bothReq := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?device_id=alex-phone&profile_id=alex&start_ms=1700000000000&end_ms=1700000300000", nil)
+	bothRec := httptest.NewRecorder()
+	h.ServeHTTP(bothRec, bothReq)
+	if bothRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for both device_id and profile_id, got %d", bothRec.Code)
+	}
+
+	// Querying unknown profile returns 404.
+	missReq := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?profile_id=unknown&start_ms=1700000000000&end_ms=1700000300000", nil)
+	missRec := httptest.NewRecorder()
+	h.ServeHTTP(missRec, missReq)
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown profile, got %d", missRec.Code)
+	}
+
+	// Delete profile returns 200.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/profiles?profile_id=alex", nil)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting profile, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestQueuedHeartbeatsAndLiveCheckinsOnTimeline(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "health-api.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+	nowMs := base + 55*minMs
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Phone was offline for 40m and uploads two queued local heartbeats (one healthy at +15m, one degraded at +55m).
+	batch := model.ReportBatch{
+		BatchID:     "hb-batch-1",
+		DeviceID:    "kid-pixel",
+		DeviceLabel: "Kid Pixel",
+		SentAtMs:    nowMs,
+		Heartbeats: []model.Heartbeat{
+			{
+				TimestampMs:               base + 15*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				AppVersion:                "1.0.0",
+				AndroidSDK:                35,
+				DeviceModel:               "Pixel 7a",
+				ReportIntervalMinutes:     15,
+				Source:                    "periodic",
+			},
+			{
+				TimestampMs:               base + 55*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: false,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				AppVersion:                "1.0.0",
+				AndroidSDK:                35,
+				DeviceModel:               "Pixel 7a",
+				ReportIntervalMinutes:     15,
+				Source:                    "sync",
+			},
+		},
+	}
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on report, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Live ping check-in at +56m.
+	nowMs = base + 56*minMs
+	pingReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pixel", nil)
+	pingReq.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
+	pingRec := httptest.NewRecorder()
+	h.ServeHTTP(pingRec, pingReq)
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on ping, got %d", pingRec.Code)
+	}
+
+	tlReq := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=kid-pixel&start_ms=1700000000000&end_ms=1700003600000&bucket_minutes=5",
+		nil,
+	)
+	tlRec := httptest.NewRecorder()
+	h.ServeHTTP(tlRec, tlReq)
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on timeline, got %d: %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tl aggregate.TimelineSummary
+	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if tl.TotalHeartbeats != 2 || tl.TotalServerCheckins != 2 {
+		t.Fatalf("expected 2 local heartbeats and 2 live checkins, got hbs=%d checkins=%d",
+			tl.TotalHeartbeats, tl.TotalServerCheckins)
+	}
+	if tl.Buckets[0].Status != "alive" || tl.Buckets[5].Status != "missing" || tl.Buckets[10].Status != "degraded" {
+		t.Fatalf("unexpected bucket statuses: b0=%s b5=%s b10=%s",
+			tl.Buckets[0].Status, tl.Buckets[5].Status, tl.Buckets[10].Status)
+	}
+}

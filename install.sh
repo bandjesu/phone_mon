@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+CDPATH=""
+
+# Install the PhoneMon Go server binary.
+# Checks prerequisites, runs Go tests, and builds one self-contained binary.
+
+ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="${PHONEMON_INSTALL_DIR:-$HOME/.local/bin}"
+BIN_PATH="$INSTALL_DIR/phonemon-server"
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "Error: Install Go 1.26 or newer before running this script." >&2
+  exit 1
+fi
+
+GO_VER_RAW="$(go env GOVERSION 2>/dev/null || go version | awk '{print $3}')"
+if [[ "$GO_VER_RAW" =~ ^go([0-9]+)\.([0-9]+) ]]; then
+  GO_MAJOR="${BASH_REMATCH[1]}"
+  GO_MINOR="${BASH_REMATCH[2]}"
+  if (( GO_MAJOR < 1 || (GO_MAJOR == 1 && GO_MINOR < 26) )); then
+    echo "Error: Install Go 1.26 or newer (found $GO_VER_RAW)." >&2
+    exit 1
+  fi
+else
+  echo "Error: Cannot parse Go version from '$GO_VER_RAW'." >&2
+  exit 1
+fi
+
+if [[ -L "$BIN_PATH" ]]; then
+  echo "Error: Target path must not be a symlink: $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "Running Go tests..."
+(
+  cd -- "$ROOT_DIR/server"
+  go test ./...
+)
+
+mkdir -p "$INSTALL_DIR"
+TMP_BIN="$(mktemp "${INSTALL_DIR}/.phonemon-server.XXXXXX")"
+cleanup() {
+  rm -f -- "${TMP_BIN:-}"
+}
+trap cleanup EXIT INT TERM HUP
+
+echo "Building PhoneMon server binary..."
+(
+  cd -- "$ROOT_DIR/server"
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" ./cmd/phonemon-server
+)
+
+chmod 755 "$TMP_BIN"
+mv -fT -- "$TMP_BIN" "$BIN_PATH"
+TMP_BIN=""
+
+echo "Installed: $BIN_PATH"
+echo "Run with (requires X-Client-Cert-CN header by default):"
+echo "  $BIN_PATH -listen 127.0.0.1:8080 -db /var/lib/phonemon/phonemon.db -ingest-prefix /ingest/v1"

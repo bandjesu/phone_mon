@@ -1,0 +1,31 @@
+# Caddy reverse proxy configuration for PhoneMon.
+# Exposes only /ingest/v1/* publicly with client certificate verification.
+# Keeps the dashboard accessible only from private LAN addresses.
+
+mon.example.com {
+    tls {
+        client_auth {
+            mode verify_if_given
+            trusted_ca_cert_file /etc/caddy/certs/phonemon-ca.crt
+        }
+    }
+
+    @ingest path /ingest/v1/*
+    handle @ingest {
+        @no_client_cert expression `{tls_client_subject} == ""`
+        respond @no_client_cert "Forbidden" 403
+
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Client-Cert-CN {tls_client_subject}
+        }
+    }
+
+    @lan remote_ip private_ranges
+    handle @lan {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    handle {
+        respond "Forbidden" 403
+    }
+}

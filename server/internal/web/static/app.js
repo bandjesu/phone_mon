@@ -1,0 +1,678 @@
+const deviceSelect = document.getElementById('deviceSelect');
+const dateInput = document.getElementById('dateInput');
+const bucketSelect = document.getElementById('bucketSelect');
+const refreshBtn = document.getElementById('refreshBtn');
+const errorBanner = document.getElementById('errorBanner');
+const profileIdInput = document.getElementById('profileIdInput');
+const profileNameInput = document.getElementById('profileNameInput');
+const saveProfileBtn = document.getElementById('saveProfileBtn');
+const pairDeviceIdInput = document.getElementById('pairDeviceIdInput');
+const generateTokenBtn = document.getElementById('generateTokenBtn');
+const pairingTokenBox = document.getElementById('pairingTokenBox');
+
+let devicesCache = [];
+let profilesCache = [];
+let tamperCache = [];
+let timelineAbort = null;
+
+function pad(n) {
+  return String(n).padStart(2, '0');
+}
+
+function todayLocalISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function fmtDuration(ms) {
+  if (!ms || ms <= 0) return '0m';
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]));
+}
+
+function showError(msg) {
+  errorBanner.textContent = msg;
+  errorBanner.hidden = false;
+}
+
+function clearError() {
+  errorBanner.textContent = '';
+  errorBanner.hidden = true;
+}
+
+function parseLocalDayRange(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+  const parts = value.split('-').map(Number);
+  const startDate = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+  if (
+    startDate.getFullYear() !== parts[0] ||
+    startDate.getMonth() !== parts[1] - 1 ||
+    startDate.getDate() !== parts[2]
+  ) {
+    return null;
+  }
+  const start = startDate.getTime();
+  const end = new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    return null;
+  }
+  return { start, end };
+}
+
+function parseSelection(val) {
+  if (!val) return null;
+  if (val.startsWith('profile:')) {
+    return { kind: 'profile', id: val.slice('profile:'.length) };
+  }
+  if (val.startsWith('device:')) {
+    return { kind: 'device', id: val.slice('device:'.length) };
+  }
+  return null;
+}
+
+async function loadDirectory() {
+  try {
+    const [devRes, profRes, tamperRes] = await Promise.all([
+      fetch('/api/v1/devices'),
+      fetch('/api/v1/profiles'),
+      fetch('/api/v1/tamper')
+    ]);
+    if (!devRes.ok) {
+      showError(`The dashboard failed to load devices (HTTP ${devRes.status}).`);
+      return;
+    }
+    if (!profRes.ok) {
+      showError(`The dashboard failed to load profiles (HTTP ${profRes.status}).`);
+      return;
+    }
+    const devData = await devRes.json();
+    const profData = await profRes.json();
+    const tamperData = tamperRes.ok ? await tamperRes.json() : { events: [] };
+    clearError();
+    devicesCache = devData.devices || [];
+    profilesCache = profData.profiles || [];
+    tamperCache = tamperData.events || [];
+
+    const prev = deviceSelect.value;
+    deviceSelect.innerHTML = '';
+
+    const validValues = new Set();
+    if (profilesCache.length > 0) {
+      const group = document.createElement('optgroup');
+      group.label = 'Profiles (Combined)';
+      for (const p of profilesCache) {
+        const opt = document.createElement('option');
+        const val = `profile:${p.profile_id}`;
+        const count = (p.devices || []).length;
+        opt.value = val;
+        opt.textContent = `All devices: ${p.display_name} (${count})`;
+        group.appendChild(opt);
+        validValues.add(val);
+      }
+      deviceSelect.appendChild(group);
+    }
+
+    if (devicesCache.length > 0) {
+      const group = document.createElement('optgroup');
+      group.label = 'Devices';
+      for (const d of devicesCache) {
+        const opt = document.createElement('option');
+        const val = `device:${d.device_id}`;
+        opt.value = val;
+        opt.textContent = `${d.device_label || d.device_id} (${d.device_id})`;
+        group.appendChild(opt);
+        validValues.add(val);
+      }
+      deviceSelect.appendChild(group);
+    }
+
+    if (validValues.size === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No profiles or devices available';
+      deviceSelect.appendChild(opt);
+      renderHealthForSelection(null);
+    } else {
+      if (prev && validValues.has(prev)) {
+        deviceSelect.value = prev;
+      }
+      renderHealthForSelection(parseSelection(deviceSelect.value));
+    }
+
+    renderProfileManager();
+    renderPairingAndTamper();
+  } catch (err) {
+    showError('The dashboard failed to load devices and profiles. Check the server connection.');
+  }
+}
+
+function renderHealthForSelection(sel) {
+  const el = document.getElementById('healthBar');
+  if (!sel) {
+    el.textContent = 'No devices send reports yet.';
+    return;
+  }
+  if (sel.kind === 'profile') {
+    const prof = profilesCache.find((p) => p.profile_id === sel.id);
+    if (!prof) {
+      el.textContent = 'Selected profile does not exist.';
+      return;
+    }
+    const devs = prof.devices || [];
+    if (devs.length === 0) {
+      el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
+      return;
+    }
+    const newestMs = Math.max(...devs.map((d) => d.last_seen_ms || 0));
+    const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
+    const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
+    const allOk = (fn) => devs.every((d) => d.latest_heartbeat && fn(d.latest_heartbeat));
+    const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
+    let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) | <strong>Latest report:</strong> ${escapeHtml(seenText)}`;
+    html += pill(allOk((h) => h.usage_access_granted), 'Usage');
+    html += pill(allOk((h) => h.notification_access_granted), 'Notifications');
+    html += pill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
+    html += pill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
+    el.innerHTML = html;
+    return;
+  }
+
+  const dev = devicesCache.find((d) => d.device_id === sel.id);
+  if (!dev) {
+    el.textContent = 'No devices send reports yet.';
+    return;
+  }
+  const hb = dev.latest_heartbeat;
+  const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
+  const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
+  const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'OK' : 'OFF'}</span>`;
+  let html = `<strong>Last report:</strong> ${escapeHtml(seenText)}`;
+  if (dev.client_cert_cn) {
+    html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
+  }
+  if (dev.paired) {
+    const keyLabel = dev.hardware_backed ? 'HW Key' : 'Key';
+    html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint || '')})</span>`;
+  } else {
+    html += '<span class="pill warn">Unpaired</span>';
+  }
+  if (hb) {
+    html += pill(hb.usage_access_granted, 'Usage');
+    html += pill(hb.notification_access_granted, 'Notifications');
+    html += pill(hb.accessibility_enabled, 'Accessibility/PiP');
+    html += pill(hb.battery_opt_ignored, 'No Battery Opt');
+    html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderProfileManager() {
+  const profWrap = document.getElementById('profileListWrap');
+  if (profilesCache.length === 0) {
+    profWrap.innerHTML = '<div class="empty">Create a profile to group multiple devices.</div>';
+  } else {
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>Name</th><th>ID</th><th>Devices</th><th>Action</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const p of profilesCache) {
+      const tr = document.createElement('tr');
+      const tdName = document.createElement('td');
+      tdName.textContent = p.display_name;
+      const tdId = document.createElement('td');
+      tdId.className = 'mono';
+      tdId.textContent = p.profile_id;
+      const tdCount = document.createElement('td');
+      tdCount.textContent = String((p.devices || []).length);
+      const tdAct = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-danger';
+      btn.textContent = 'Delete';
+      btn.addEventListener('click', () => deleteProfile(p.profile_id));
+      tdAct.appendChild(btn);
+      tr.append(tdName, tdId, tdCount, tdAct);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    profWrap.innerHTML = '';
+    profWrap.appendChild(table);
+  }
+
+  const devWrap = document.getElementById('deviceAssignWrap');
+  if (devicesCache.length === 0) {
+    devWrap.innerHTML = '<div class="empty">No devices available for assignment.</div>';
+    return;
+  }
+  const table = document.createElement('table');
+  table.innerHTML = '<thead><tr><th>Device</th><th>Profile</th></tr></thead>';
+  const tbody = document.createElement('tbody');
+  for (const d of devicesCache) {
+    const tr = document.createElement('tr');
+    const tdDev = document.createElement('td');
+    tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>`;
+    const tdSel = document.createElement('td');
+    const sel = document.createElement('select');
+    sel.setAttribute('aria-label', `Profile for ${d.device_id}`);
+    const emptyOpt = document.createElement('option');
+    emptyOpt.value = '';
+    emptyOpt.textContent = 'Unassigned';
+    sel.appendChild(emptyOpt);
+    for (const p of profilesCache) {
+      const opt = document.createElement('option');
+      opt.value = p.profile_id;
+      opt.textContent = p.display_name;
+      sel.appendChild(opt);
+    }
+    sel.value = d.profile_id || '';
+    sel.addEventListener('change', () => assignDeviceProfile(d.device_id, sel.value));
+    tdSel.appendChild(sel);
+    tr.append(tdDev, tdSel);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  devWrap.innerHTML = '';
+  devWrap.appendChild(table);
+}
+
+function renderPairingAndTamper() {
+  const keysWrap = document.getElementById('pairedKeysWrap');
+  if (devicesCache.length === 0) {
+    keysWrap.innerHTML = '<div class="empty">No devices registered yet.</div>';
+  } else {
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>Device</th><th>Key</th><th>Seq</th><th>Action</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const d of devicesCache) {
+      const tr = document.createElement('tr');
+      const tdDev = document.createElement('td');
+      tdDev.textContent = d.device_label || d.device_id;
+      const tdKey = document.createElement('td');
+      tdKey.className = 'mono';
+      tdKey.textContent = d.paired
+        ? `${d.hardware_backed ? 'HW' : 'SW'} ${d.key_fingerprint || ''}`
+        : 'Unpaired';
+      const tdSeq = document.createElement('td');
+      tdSeq.textContent = d.paired ? String(d.last_seq || 0) : '-';
+      const tdAct = document.createElement('td');
+      if (d.paired) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-danger';
+        btn.textContent = 'Unpair';
+        btn.addEventListener('click', () => revokeDevicePairing(d.device_id));
+        tdAct.appendChild(btn);
+      } else {
+        tdAct.textContent = '-';
+      }
+      tr.append(tdDev, tdKey, tdSeq, tdAct);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    keysWrap.innerHTML = '';
+    keysWrap.appendChild(table);
+  }
+
+  const tamperWrap = document.getElementById('tamperEventsWrap');
+  if (tamperCache.length === 0) {
+    tamperWrap.innerHTML = '<div class="empty">No tamper or signature alerts recorded.</div>';
+    return;
+  }
+  renderTable('tamperEventsWrap', tamperCache.slice(0, 20), ['Time', 'Device', 'Event', 'Details'], (ev) => [
+    fmtClock(ev.timestamp_ms),
+    `<span class="mono">${escapeHtml(ev.device_id)}</span>`,
+    `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
+    escapeHtml(ev.details)
+  ]);
+}
+
+async function generatePairingToken() {
+  const deviceId = pairDeviceIdInput.value.trim();
+  try {
+    const res = await fetch('/api/v1/pairing/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      showError(errBody.error || `The dashboard failed to generate a pairing token (HTTP ${res.status}).`);
+      return;
+    }
+    const data = await res.json();
+    clearError();
+    const exp = new Date(data.expires_at_ms).toLocaleTimeString();
+    pairingTokenBox.innerHTML =
+      `<strong>One-Time Pairing Token (expires ${escapeHtml(exp)}):</strong><br>` +
+      `<span class="mono">${escapeHtml(data.pairing_token)}</span>`;
+    pairingTokenBox.hidden = false;
+  } catch (err) {
+    showError('The dashboard failed to generate a pairing token.');
+  }
+}
+
+async function revokeDevicePairing(deviceId) {
+  try {
+    const res = await fetch(`/api/v1/devices/pairing?device_id=${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE'
+    });
+    if (!res.ok) {
+      showError(`The dashboard failed to unpair the device (HTTP ${res.status}).`);
+      return;
+    }
+    clearError();
+    await loadDirectory();
+  } catch (err) {
+    showError('The dashboard failed to unpair the device.');
+  }
+}
+
+async function saveProfile() {
+  const profileId = profileIdInput.value.trim();
+  const displayName = profileNameInput.value.trim();
+  if (!profileId || !displayName) {
+    showError('Enter both a profile ID and a display name.');
+    return;
+  }
+  try {
+    const res = await fetch('/api/v1/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile_id: profileId, display_name: displayName })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      showError(errBody.error || `The dashboard failed to save the profile (HTTP ${res.status}).`);
+      return;
+    }
+    profileIdInput.value = '';
+    profileNameInput.value = '';
+    clearError();
+    await loadDirectory();
+    await loadTimeline();
+  } catch (err) {
+    showError('The dashboard failed to save the profile.');
+  }
+}
+
+async function deleteProfile(profileId) {
+  try {
+    const res = await fetch(`/api/v1/profiles?profile_id=${encodeURIComponent(profileId)}`, {
+      method: 'DELETE'
+    });
+    if (!res.ok) {
+      showError(`The dashboard failed to delete the profile (HTTP ${res.status}).`);
+      return;
+    }
+    clearError();
+    await loadDirectory();
+    await loadTimeline();
+  } catch (err) {
+    showError('The dashboard failed to delete the profile.');
+  }
+}
+
+async function assignDeviceProfile(deviceId, profileId) {
+  try {
+    const res = await fetch('/api/v1/devices/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId, profile_id: profileId })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      showError(errBody.error || `The dashboard failed to assign the device (HTTP ${res.status}).`);
+      return;
+    }
+    clearError();
+    await loadDirectory();
+    await loadTimeline();
+  } catch (err) {
+    showError('The dashboard failed to assign the device.');
+  }
+}
+
+async function loadTimeline() {
+  const sel = parseSelection(deviceSelect.value);
+  if (!sel) return;
+  renderHealthForSelection(sel);
+
+  const range = parseLocalDayRange(dateInput.value);
+  if (!range) {
+    showError('Select a valid date to load timeline data.');
+    return;
+  }
+
+  if (timelineAbort) {
+    timelineAbort.abort();
+  }
+  const controller = new AbortController();
+  timelineAbort = controller;
+
+  const bucket = bucketSelect.value;
+  const queryKey = sel.kind === 'profile' ? 'profile_id' : 'device_id';
+  const url =
+    `/api/v1/timeline?${queryKey}=${encodeURIComponent(sel.id)}` +
+    `&start_ms=${range.start}&end_ms=${range.end}&bucket_minutes=${encodeURIComponent(bucket)}`;
+
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) {
+      showError(`The dashboard failed to load timeline data (HTTP ${res.status}).`);
+      return;
+    }
+    const data = await res.json();
+    clearError();
+    renderSummary(data);
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return;
+    }
+    showError('The dashboard failed to load timeline data. Check the server connection.');
+  }
+}
+
+function renderAxisLabels(axis, buckets) {
+  axis.innerHTML = '';
+  if (!buckets || buckets.length === 0) {
+    return;
+  }
+  const ticks = Math.min(8, buckets.length);
+  for (let i = 0; i <= ticks; i++) {
+    const span = document.createElement('span');
+    if (i === ticks) {
+      span.textContent = fmtClock(buckets[buckets.length - 1].end_ms);
+    } else {
+      const idx = Math.floor((i * buckets.length) / ticks);
+      span.textContent = fmtClock(buckets[idx].start_ms);
+    }
+    axis.appendChild(span);
+  }
+}
+
+function renderSummary(data) {
+  document.getElementById('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
+  document.getElementById('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
+  document.getElementById('metricPip').textContent = fmtDuration(data.total_pip_ms);
+  document.getElementById('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
+  document.getElementById('metricHealth').textContent =
+    `${data.total_heartbeats || 0} / ${data.total_server_checkins || 0}`;
+
+  const timeline = document.getElementById('timeline');
+  const axis = document.getElementById('axisLabels');
+  const detail = document.getElementById('bucketDetail');
+  timeline.innerHTML = '';
+
+  const buckets = data.buckets || [];
+  const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
+
+  buckets.forEach((b) => {
+    const col = document.createElement('div');
+    col.className = 'bar-col';
+    col.setAttribute('tabindex', '0');
+    col.setAttribute('role', 'button');
+    col.setAttribute('aria-label', `${fmtClock(b.start_ms)} to ${fmtClock(b.end_ms)}`);
+
+    const bucketWidthMs = Math.max(1, (b.end_ms - b.start_ms) || defaultBucketWidthMs);
+    const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
+    const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
+    const pipPct = Math.min(100, ((b.pip_ms || 0) / bucketWidthMs) * 100);
+    const screenPct = Math.min(100, (screenMs / bucketWidthMs) * 100);
+
+    // Stack locked media on top of PiP on top of screen usage (capped at 100% height).
+    const totalPct = screenPct + pipPct + lockedPct;
+    const scale = totalPct > 100 ? 100 / totalPct : 1;
+
+    if (b.server_checkin_count > 0) {
+      const dot = document.createElement('div');
+      dot.className = 'checkin-dot';
+      dot.title = `${b.server_checkin_count} live server check-in(s)`;
+      col.appendChild(dot);
+    }
+    if (lockedPct > 0) {
+      const seg = document.createElement('div');
+      seg.className = 'bar-seg seg-locked';
+      seg.style.height = `${lockedPct * scale}%`;
+      col.appendChild(seg);
+    }
+    if (pipPct > 0) {
+      const seg = document.createElement('div');
+      seg.className = 'bar-seg seg-pip';
+      seg.style.height = `${pipPct * scale}%`;
+      col.appendChild(seg);
+    }
+    if (screenPct > 0) {
+      const seg = document.createElement('div');
+      seg.className = 'bar-seg seg-screen';
+      seg.style.height = `${screenPct * scale}%`;
+      col.appendChild(seg);
+    }
+    const statusStrip = document.createElement('div');
+    const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
+    statusStrip.className = `status-bar status-${st}`;
+    col.appendChild(statusStrip);
+
+    const showDetail = () => {
+      const appList = Object.entries(b.apps || {})
+        .sort((a, c) => c[1] - a[1])
+        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+      const pipList = Object.entries(b.pip_apps || {})
+        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+      const lockedList = Object.entries(b.locked_apps || {})
+        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+      const disabledList = (b.disabled_permissions || []).map(escapeHtml).join(', ');
+      const statusText =
+        st === 'alive' ? 'Alive (all permissions OK)' :
+        st === 'degraded' ? `Permissions OFF (${disabledList})` :
+        'No heartbeat (offline, force-stopped, or uninstalled)';
+
+      detail.innerHTML =
+        `<strong>${fmtClock(b.start_ms)} - ${fmtClock(b.end_ms)}</strong> | ` +
+        `Status: <strong>${statusText}</strong> | ` +
+        `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}<br>` +
+        `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
+        `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)}` +
+        (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
+        (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
+        (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
+    };
+    col.addEventListener('mouseenter', showDetail);
+    col.addEventListener('click', showDetail);
+    col.addEventListener('focus', showDetail);
+    col.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        showDetail();
+      }
+    });
+    timeline.appendChild(col);
+  });
+
+  renderAxisLabels(axis, buckets);
+
+  renderTable('appTableWrap', data.app_totals, ['App', 'Package', 'Duration'], (r) => [
+    escapeHtml(r.app_label),
+    `<span class="mono">${escapeHtml(r.package_name)}</span>`,
+    fmtDuration(r.duration_ms)
+  ]);
+  renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
+    escapeHtml(r.pip_app_label),
+    escapeHtml(r.under_app_label || 'Home / System'),
+    fmtDuration(r.duration_ms)
+  ]);
+  renderTable('lockedTableWrap', data.locked_media_totals, ['Media App', 'Output', 'Duration'], (r) => [
+    escapeHtml(r.app_label),
+    escapeHtml(r.audio_output),
+    fmtDuration(r.duration_ms)
+  ]);
+
+  const combined = [
+    ...(data.pip_sessions || []).map((s) => ({
+      start: s.start_ms,
+      end: s.end_ms,
+      kind: 'PiP',
+      desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || 'Home'} (${s.source})`
+    })),
+    ...(data.locked_media_sessions || []).map((s) => ({
+      start: s.start_ms,
+      end: s.end_ms,
+      kind: 'Locked',
+      desc: `${s.app_label || s.package_name} (${s.audio_output})`
+    }))
+  ].sort((a, b) => b.start - a.start).slice(0, 30);
+
+  renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
+    `${fmtClock(r.start)}-${fmtClock(r.end)}`,
+    escapeHtml(r.kind),
+    escapeHtml(r.desc),
+    fmtDuration(r.end - r.start)
+  ]);
+}
+
+function renderTable(targetId, rows, headers, mapRow) {
+  const wrap = document.getElementById(targetId);
+  if (!rows || rows.length === 0) {
+    wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+    return;
+  }
+  const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
+  const trs = rows.map((r) => `<tr>${mapRow(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
+  wrap.innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+}
+
+dateInput.value = todayLocalISO();
+deviceSelect.addEventListener('change', loadTimeline);
+dateInput.addEventListener('change', loadTimeline);
+bucketSelect.addEventListener('change', loadTimeline);
+saveProfileBtn.addEventListener('click', saveProfile);
+generateTokenBtn.addEventListener('click', generatePairingToken);
+refreshBtn.addEventListener('click', async () => {
+  await loadDirectory();
+  await loadTimeline();
+});
+
+(async () => {
+  await loadDirectory();
+  await loadTimeline();
+})();

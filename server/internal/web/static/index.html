@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PhoneMon Dashboard</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>PhoneMon Activity</h1>
+    <div class="controls">
+      <select id="deviceSelect" aria-label="Profile or Device"></select>
+      <input type="date" id="dateInput" aria-label="Date">
+      <select id="bucketSelect" aria-label="Resolution">
+        <option value="5">5-minute blocks</option>
+        <option value="15">15-minute blocks</option>
+        <option value="60">Hourly blocks</option>
+      </select>
+      <button id="refreshBtn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="error-banner" id="errorBanner" role="alert" hidden></div>
+    <div class="health-bar" id="healthBar">Select a profile or device to inspect status.</div>
+
+    <details class="card profile-panel" id="profilePanel">
+      <summary>Manage Profiles and Device Assignments</summary>
+      <div class="profile-controls">
+        <input type="text" id="profileIdInput" placeholder="Profile ID (e.g. alex)" aria-label="Profile ID">
+        <input type="text" id="profileNameInput" placeholder="Display Name (e.g. Alex)" aria-label="Display Name">
+        <button id="saveProfileBtn" type="button">Save Profile</button>
+      </div>
+      <div class="grid-2 profile-tables">
+        <div>
+          <h3>Profiles</h3>
+          <div id="profileListWrap"></div>
+        </div>
+        <div>
+          <h3>Device Assignments</h3>
+          <div id="deviceAssignWrap"></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="card profile-panel" id="pairingPanel">
+      <summary>Device Pairing and Security Alerts</summary>
+      <div class="profile-controls">
+        <input type="text" id="pairDeviceIdInput" placeholder="Optional Device ID filter" aria-label="Optional Device ID">
+        <button id="generateTokenBtn" type="button">Generate One-Time Pairing Token</button>
+      </div>
+      <div class="token-box" id="pairingTokenBox" hidden></div>
+      <div class="grid-2 profile-tables">
+        <div>
+          <h3>Paired Device Keys</h3>
+          <div id="pairedKeysWrap"></div>
+        </div>
+        <div>
+          <h3>Recent Tamper Alerts</h3>
+          <div id="tamperEventsWrap"></div>
+        </div>
+      </div>
+    </details>
+
+    <div class="cards">
+      <div class="card">
+        <h2>Screen Time</h2>
+        <div class="metric" id="metricScreen">--</div>
+      </div>
+      <div class="card">
+        <h2>Foreground Apps</h2>
+        <div class="metric" id="metricForeground">--</div>
+      </div>
+      <div class="card">
+        <h2>Picture-in-Picture</h2>
+        <div class="metric" id="metricPip">--</div>
+      </div>
+      <div class="card">
+        <h2>Locked Media</h2>
+        <div class="metric" id="metricLocked">--</div>
+      </div>
+      <div class="card">
+        <h2>Heartbeats / Check-ins</h2>
+        <div class="metric" id="metricHealth">--</div>
+      </div>
+    </div>
+
+    <section class="card">
+      <h2>Activity Timeline</h2>
+      <div class="legend">
+        <span><span class="dot seg-screen"></span>Screen / Foreground</span>
+        <span><span class="dot seg-pip"></span>Picture-in-Picture</span>
+        <span><span class="dot seg-locked"></span>Locked Media</span>
+        <span><span class="dot status-alive"></span>Alive (No data = Idle)</span>
+        <span><span class="dot status-degraded"></span>Permissions OFF</span>
+        <span><span class="dot status-missing"></span>No Heartbeat / Disabled</span>
+        <span><span class="dot checkin-dot-legend"></span>Live Server Check-in</span>
+      </div>
+      <div class="timeline-wrap">
+        <div class="timeline" id="timeline"></div>
+        <div class="axis-labels" id="axisLabels"></div>
+      </div>
+      <div class="bucket-detail" id="bucketDetail">Select a time block to inspect apps for that window.</div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2>Foreground Apps</h2>
+        <div id="appTableWrap"></div>
+      </section>
+      <section class="card">
+        <h2>Picture-in-Picture Overlaps</h2>
+        <div id="pipTableWrap"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2>Locked Media Totals</h2>
+        <div id="lockedTableWrap"></div>
+      </section>
+      <section class="card">
+        <h2>Recent PiP and Locked Sessions</h2>
+        <div id="sessionListWrap"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

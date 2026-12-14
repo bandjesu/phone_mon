@@ -1,0 +1,1633 @@
+// Package storage persists telemetry batches and queries sessions in SQLite.
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+
+	_ "modernc.org/sqlite"
+
+	"phone_mon/server/internal/model"
+)
+
+const sqlitePragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+
+// ErrDeviceOwnerMismatch indicates that a client certificate does not match the recorded device owner.
+var ErrDeviceOwnerMismatch = errors.New("client certificate does not own device_id")
+
+// ErrNotFound indicates that a requested device or profile does not exist.
+var ErrNotFound = errors.New("record does not exist")
+
+// ErrAlreadyPaired indicates that a device already has an active hardware key binding.
+var ErrAlreadyPaired = errors.New("device is already paired")
+
+// ErrInvalidPairingToken indicates that a pairing token is unknown, expired, or already used.
+var ErrInvalidPairingToken = errors.New("pairing token is invalid, expired, or already used")
+
+// ErrSequenceReplay indicates that a signed request reused or rolled back its sequence number.
+var ErrSequenceReplay = errors.New("request sequence number is not greater than the last accepted sequence")
+
+// Store defines persistence operations required by the HTTP server.
+type Store interface {
+	SaveBatch(ctx context.Context, batch model.ReportBatch, clientCertCN string, receivedAtMs int64) (bool, error)
+	SaveSignedBatch(ctx context.Context, batch model.ReportBatch, clientCertCN string, receivedAtMs int64, seq uint64) (bool, error)
+	ListDevices(ctx context.Context) ([]model.DeviceSummary, error)
+	QuerySessions(ctx context.Context, deviceID string, startMs, endMs int64) (
+		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
+	)
+	ListProfiles(ctx context.Context) ([]model.Profile, error)
+	UpsertProfile(ctx context.Context, profileID, displayName string, nowMs int64) error
+	DeleteProfile(ctx context.Context, profileID string) error
+	AssignDeviceProfile(ctx context.Context, deviceID, profileID string) error
+	QueryProfileSessions(ctx context.Context, profileID string, startMs, endMs int64) (
+		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
+	)
+	RecordServerCheckin(ctx context.Context, deviceID, endpoint, clientCertCN string, receivedAtMs int64) error
+	QueryHealth(ctx context.Context, deviceID string, startMs, endMs int64) (
+		[]model.Heartbeat, []model.ServerCheckin, error,
+	)
+	QueryProfileHealth(ctx context.Context, profileID string, startMs, endMs int64) (
+		[]model.Heartbeat, []model.ServerCheckin, error,
+	)
+	CreatePairingToken(ctx context.Context, tokenHash, restrictedDeviceID string, createdAtMs, expiresAtMs int64) error
+	CompletePairing(
+		ctx context.Context,
+		tokenHash, deviceID, deviceLabel, clientCertCN string,
+		spkiDER []byte,
+		keyFingerprint string,
+		hardwareBacked bool,
+		attestationJSON string,
+		nowMs int64,
+	) error
+	GetDeviceKey(ctx context.Context, deviceID string) (*model.DeviceKeyRecord, error)
+	RevokeDevicePairing(ctx context.Context, deviceID string) error
+	RecordTamperEvent(ctx context.Context, deviceID, eventType, details string, nowMs int64) error
+	ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error)
+	Close() error
+}
+
+// SQLiteStore implements Store backed by a single SQLite database file.
+type SQLiteStore struct {
+	db *sql.DB
+	mu sync.Mutex
+}
+
+// OpenSQLite opens or creates a SQLite database and initializes its schema.
+func OpenSQLite(dsn string) (*SQLiteStore, error) {
+	db, err := sql.Open("sqlite", sqliteDSN(dsn))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Limit SQLite to one connection to prevent SQLITE_BUSY under concurrent writes.
+	db.SetMaxOpenConns(1)
+
+	if err := initSchema(db); err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("close sqlite: %w", closeErr))
+		}
+		return nil, err
+	}
+	if path, ok := dbFilePath(dsn); ok {
+		if err := os.Chmod(path, 0o600); err != nil {
+			if closeErr := db.Close(); closeErr != nil {
+				return nil, errors.Join(fmt.Errorf("chmod sqlite file: %w", err), fmt.Errorf("close sqlite: %w", closeErr))
+			}
+			return nil, fmt.Errorf("chmod sqlite file: %w", err)
+		}
+	}
+	return &SQLiteStore{db: db}, nil
+}
+
+func sqliteDSN(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == ":memory:" {
+		return "file::memory:?" + sqlitePragmas
+	}
+	if strings.Contains(trimmed, "?") {
+		return trimmed + "&" + sqlitePragmas
+	}
+	return trimmed + "?" + sqlitePragmas
+}
+
+func dbFilePath(dsn string) (string, bool) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:") {
+		return "", false
+	}
+	path := trimmed
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	path = strings.TrimPrefix(path, "file:")
+	if path == "" || path == ":memory:" {
+		return "", false
+	}
+	return path, true
+}
+
+func initSchema(db *sql.DB) error {
+	stmts := []string{
+		`PRAGMA journal_mode=WAL;`,
+		`PRAGMA foreign_keys=ON;`,
+		`CREATE TABLE IF NOT EXISTS profiles (
+			profile_id TEXT PRIMARY KEY,
+			display_name TEXT NOT NULL,
+			created_at_ms INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS devices (
+			device_id TEXT PRIMARY KEY,
+			device_label TEXT NOT NULL,
+			profile_id TEXT NOT NULL DEFAULT '',
+			client_cert_cn TEXT NOT NULL DEFAULT '',
+			last_seen_ms INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS batches (
+			batch_id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			received_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (device_id, batch_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS app_sessions (
+			id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			package_name TEXT NOT NULL,
+			app_label TEXT NOT NULL,
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			category TEXT NOT NULL,
+			PRIMARY KEY (device_id, id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_app_sessions_device_time
+			ON app_sessions(device_id, start_ms, end_ms);`,
+		`CREATE TABLE IF NOT EXISTS pip_sessions (
+			id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			pip_package TEXT NOT NULL,
+			pip_app_label TEXT NOT NULL,
+			under_package TEXT NOT NULL,
+			under_app_label TEXT NOT NULL,
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			source TEXT NOT NULL,
+			PRIMARY KEY (device_id, id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_pip_sessions_device_time
+			ON pip_sessions(device_id, start_ms, end_ms);`,
+		`CREATE TABLE IF NOT EXISTS media_sessions (
+			id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			package_name TEXT NOT NULL,
+			app_label TEXT NOT NULL,
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			screen_state TEXT NOT NULL,
+			audio_output TEXT NOT NULL,
+			PRIMARY KEY (device_id, id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_media_sessions_device_time
+			ON media_sessions(device_id, start_ms, end_ms);`,
+		`CREATE TABLE IF NOT EXISTS heartbeats (
+			device_id TEXT NOT NULL,
+			timestamp_ms INTEGER NOT NULL,
+			usage_access_granted INTEGER NOT NULL,
+			notification_access_granted INTEGER NOT NULL,
+			accessibility_enabled INTEGER NOT NULL,
+			battery_opt_ignored INTEGER NOT NULL,
+			app_version TEXT NOT NULL,
+			android_sdk INTEGER NOT NULL,
+			device_model TEXT NOT NULL,
+			report_interval_minutes INTEGER NOT NULL DEFAULT 15,
+			source TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (device_id, timestamp_ms)
+		);`,
+		`CREATE TABLE IF NOT EXISTS server_checkins (
+			device_id TEXT NOT NULL,
+			received_at_ms INTEGER NOT NULL,
+			endpoint TEXT NOT NULL,
+			client_cert_cn TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (device_id, received_at_ms, endpoint)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_server_checkins_device_time
+			ON server_checkins(device_id, received_at_ms);`,
+		`CREATE TABLE IF NOT EXISTS pairing_tokens (
+			token_hash TEXT PRIMARY KEY,
+			device_id TEXT NOT NULL DEFAULT '',
+			created_at_ms INTEGER NOT NULL,
+			expires_at_ms INTEGER NOT NULL,
+			used_at_ms INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS device_keys (
+			device_id TEXT PRIMARY KEY,
+			public_key_spki BLOB NOT NULL,
+			key_fingerprint TEXT NOT NULL,
+			hardware_backed INTEGER NOT NULL DEFAULT 0,
+			attestation_json TEXT NOT NULL DEFAULT '',
+			paired_at_ms INTEGER NOT NULL,
+			last_seq INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS tamper_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			device_id TEXT NOT NULL,
+			timestamp_ms INTEGER NOT NULL,
+			event_type TEXT NOT NULL,
+			details TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_tamper_events_time
+			ON tamper_events(timestamp_ms DESC);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("init schema: %w", err)
+		}
+	}
+	if err := ensureDeviceProfileColumn(db); err != nil {
+		return err
+	}
+	if err := ensureHeartbeatColumns(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_devices_profile_id ON devices(profile_id);`); err != nil {
+		return fmt.Errorf("create devices profile index: %w", err)
+	}
+	return nil
+}
+
+func ensureHeartbeatColumns(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(heartbeats)`)
+	if err != nil {
+		return fmt.Errorf("inspect heartbeats columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close heartbeats table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasInterval := false
+	hasSource := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan heartbeats table_info: %w", err)
+		}
+		if name == "report_interval_minutes" {
+			hasInterval = true
+		}
+		if name == "source" {
+			hasSource = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate heartbeats table_info: %w", err)
+	}
+	if !hasInterval {
+		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN report_interval_minutes INTEGER NOT NULL DEFAULT 15`); err != nil {
+			return fmt.Errorf("add heartbeats.report_interval_minutes column: %w", err)
+		}
+	}
+	if !hasSource {
+		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN source TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add heartbeats.source column: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureDeviceProfileColumn(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return fmt.Errorf("inspect devices columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasProfileID := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan table_info: %w", err)
+		}
+		if name == "profile_id" {
+			hasProfileID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate table_info: %w", err)
+	}
+	if !hasProfileID {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN profile_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add devices.profile_id column: %w", err)
+		}
+	}
+	return nil
+}
+
+// SaveBatch stores one report batch atomically without advancing a device sequence counter.
+// It returns true when the batch is new, or false when the batch already exists.
+func (s *SQLiteStore) SaveBatch(
+	ctx context.Context,
+	batch model.ReportBatch,
+	clientCertCN string,
+	receivedAtMs int64,
+) (bool, error) {
+	return s.saveBatchInternal(ctx, batch, clientCertCN, receivedAtMs, false, 0)
+}
+
+// SaveSignedBatch atomically verifies and advances last_seq and stores one signed report batch.
+func (s *SQLiteStore) SaveSignedBatch(
+	ctx context.Context,
+	batch model.ReportBatch,
+	clientCertCN string,
+	receivedAtMs int64,
+	seq uint64,
+) (bool, error) {
+	return s.saveBatchInternal(ctx, batch, clientCertCN, receivedAtMs, true, seq)
+}
+
+func (s *SQLiteStore) saveBatchInternal(
+	ctx context.Context,
+	batch model.ReportBatch,
+	clientCertCN string,
+	receivedAtMs int64,
+	enforceSeq bool,
+	seq uint64,
+) (inserted bool, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
+
+	if enforceSeq {
+		var lastSeq int64
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT last_seq FROM device_keys WHERE device_id = ?`,
+			batch.DeviceID,
+		).Scan(&lastSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, fmt.Errorf("query device sequence: %w", err)
+		}
+		if seq == 0 || int64(seq) <= lastSeq {
+			return false, ErrSequenceReplay
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE device_keys SET last_seq = ? WHERE device_id = ?`,
+			int64(seq), batch.DeviceID,
+		); err != nil {
+			return false, fmt.Errorf("advance device sequence: %w", err)
+		}
+	}
+
+	if clientCertCN != "" {
+		var existingCN string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
+			batch.DeviceID,
+		).Scan(&existingCN)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("query device owner: %w", err)
+		}
+		if err == nil && existingCN != "" && existingCN != clientCertCN {
+			return false, ErrDeviceOwnerMismatch
+		}
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO batches(batch_id, device_id, received_at_ms) VALUES (?, ?, ?)`,
+		batch.BatchID, batch.DeviceID, receivedAtMs,
+	)
+	if err != nil {
+		return false, fmt.Errorf("insert batch: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read batch rows: %w", err)
+	}
+	if affected == 0 {
+		return false, nil
+	}
+
+	label := batch.DeviceLabel
+	if label == "" {
+		label = batch.DeviceID
+	}
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(device_id) DO UPDATE SET
+			device_label = excluded.device_label,
+			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
+			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms)`,
+		batch.DeviceID, label, clientCertCN, receivedAtMs,
+	)
+	if err != nil {
+		return false, fmt.Errorf("upsert device: %w", err)
+	}
+
+	if err := insertAppSessions(ctx, tx, batch.DeviceID, batch.AppSessions); err != nil {
+		return false, err
+	}
+	if err := insertPipSessions(ctx, tx, batch.DeviceID, batch.PipSessions); err != nil {
+		return false, err
+	}
+	if err := insertMediaSessions(ctx, tx, batch.DeviceID, batch.MediaSessions); err != nil {
+		return false, err
+	}
+
+	hbs := make([]model.Heartbeat, 0, len(batch.Heartbeats)+1)
+	hbs = append(hbs, batch.Heartbeats...)
+	if batch.Heartbeat != nil {
+		hbs = append(hbs, *batch.Heartbeat)
+	}
+	if err := insertHeartbeats(ctx, tx, batch.DeviceID, hbs); err != nil {
+		return false, err
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO server_checkins(device_id, received_at_ms, endpoint, client_cert_cn)
+		 VALUES (?, ?, 'report', ?)`,
+		batch.DeviceID, receivedAtMs, clientCertCN,
+	); err != nil {
+		return false, fmt.Errorf("insert server checkin: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit tx: %w", err)
+	}
+	return true, nil
+}
+
+func insertHeartbeats(ctx context.Context, tx *sql.Tx, deviceID string, heartbeats []model.Heartbeat) (retErr error) {
+	if len(heartbeats) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR REPLACE INTO heartbeats(
+			device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+			accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+			device_model, report_interval_minutes, source
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare heartbeat insert: %w", err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close heartbeat stmt: %w", closeErr)
+		}
+	}()
+
+	for _, hb := range heartbeats {
+		interval := hb.ReportIntervalMinutes
+		if interval <= 0 {
+			interval = 15
+		}
+		if _, err := stmt.ExecContext(
+			ctx,
+			deviceID,
+			hb.TimestampMs,
+			boolToInt(hb.UsageAccessGranted),
+			boolToInt(hb.NotificationAccessGranted),
+			boolToInt(hb.AccessibilityEnabled),
+			boolToInt(hb.BatteryOptIgnored),
+			hb.AppVersion,
+			hb.AndroidSDK,
+			hb.DeviceModel,
+			interval,
+			hb.Source,
+		); err != nil {
+			return fmt.Errorf("insert heartbeat: %w", err)
+		}
+	}
+	return nil
+}
+
+func insertAppSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessions []model.AppSession) (retErr error) {
+	if len(sessions) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR IGNORE INTO app_sessions(id, device_id, package_name, app_label, start_ms, end_ms, category)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare app session insert: %w", err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close app session stmt: %w", closeErr)
+		}
+	}()
+
+	for _, a := range sessions {
+		if _, err := stmt.ExecContext(
+			ctx,
+			a.ID, deviceID, a.PackageName, a.AppLabel, a.StartMs, a.EndMs, a.Category,
+		); err != nil {
+			return fmt.Errorf("insert app session: %w", err)
+		}
+	}
+	return nil
+}
+
+func insertPipSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessions []model.PipSession) (retErr error) {
+	if len(sessions) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR IGNORE INTO pip_sessions(id, device_id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare pip session insert: %w", err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close pip session stmt: %w", closeErr)
+		}
+	}()
+
+	for _, p := range sessions {
+		if _, err := stmt.ExecContext(
+			ctx,
+			p.ID, deviceID, p.PipPackage, p.PipAppLabel, p.UnderPackage, p.UnderAppLabel, p.StartMs, p.EndMs, p.Source,
+		); err != nil {
+			return fmt.Errorf("insert pip session: %w", err)
+		}
+	}
+	return nil
+}
+
+func insertMediaSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessions []model.MediaSession) (retErr error) {
+	if len(sessions) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR IGNORE INTO media_sessions(id, device_id, package_name, app_label, start_ms, end_ms, screen_state, audio_output)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare media session insert: %w", err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close media session stmt: %w", closeErr)
+		}
+	}()
+
+	for _, m := range sessions {
+		if _, err := stmt.ExecContext(
+			ctx,
+			m.ID, deviceID, m.PackageName, m.AppLabel, m.StartMs, m.EndMs, m.ScreenState, m.AudioOutput,
+		); err != nil {
+			return fmt.Errorf("insert media session: %w", err)
+		}
+	}
+	return nil
+}
+
+// ListDevices returns all known devices sorted by most recent report time.
+func (s *SQLiteStore) ListDevices(ctx context.Context) (devices []model.DeviceSummary, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`WITH latest_heartbeats AS (
+			SELECT
+				device_id,
+				timestamp_ms,
+				usage_access_granted,
+				notification_access_granted,
+				accessibility_enabled,
+				battery_opt_ignored,
+				app_version,
+				android_sdk,
+				device_model,
+				report_interval_minutes,
+				source,
+				ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY timestamp_ms DESC) AS rn
+			FROM heartbeats
+		)
+		SELECT
+			d.device_id,
+			d.device_label,
+			d.profile_id,
+			d.client_cert_cn,
+			d.last_seen_ms,
+			k.paired_at_ms,
+			k.hardware_backed,
+			k.key_fingerprint,
+			k.last_seq,
+			h.timestamp_ms,
+			h.usage_access_granted,
+			h.notification_access_granted,
+			h.accessibility_enabled,
+			h.battery_opt_ignored,
+			h.app_version,
+			h.android_sdk,
+			h.device_model,
+			h.report_interval_minutes,
+			h.source
+		FROM devices d
+		LEFT JOIN device_keys k
+			ON k.device_id = d.device_id
+		LEFT JOIN latest_heartbeats h
+			ON h.device_id = d.device_id AND h.rn = 1
+		ORDER BY d.last_seen_ms DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query devices: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close device rows: %w", closeErr)
+		}
+	}()
+
+	devices = []model.DeviceSummary{}
+	for rows.Next() {
+		var d model.DeviceSummary
+		var pairedAt, hwBacked, lastSeq sql.NullInt64
+		var keyFP sql.NullString
+		var hbTS, usage, notif, access, batt, sdk, intervalMin sql.NullInt64
+		var appVer, devModel, hbSource sql.NullString
+		if err := rows.Scan(
+			&d.DeviceID, &d.DeviceLabel, &d.ProfileID, &d.ClientCertCN, &d.LastSeenMs,
+			&pairedAt, &hwBacked, &keyFP, &lastSeq,
+			&hbTS, &usage, &notif, &access, &batt, &appVer, &sdk, &devModel, &intervalMin, &hbSource,
+		); err != nil {
+			return nil, fmt.Errorf("scan device: %w", err)
+		}
+		if pairedAt.Valid {
+			d.Paired = true
+			d.PairedAtMs = pairedAt.Int64
+			d.HardwareBacked = hwBacked.Int64 != 0
+			d.KeyFingerprint = keyFP.String
+			if lastSeq.Int64 > 0 {
+				d.LastSeq = uint64(lastSeq.Int64)
+			}
+		}
+		if hbTS.Valid {
+			d.LatestHeartbeat = &model.Heartbeat{
+				TimestampMs:               hbTS.Int64,
+				UsageAccessGranted:        usage.Int64 != 0,
+				NotificationAccessGranted: notif.Int64 != 0,
+				AccessibilityEnabled:      access.Int64 != 0,
+				BatteryOptIgnored:         batt.Int64 != 0,
+				AppVersion:                appVer.String,
+				AndroidSDK:                int(sdk.Int64),
+				DeviceModel:               devModel.String,
+				ReportIntervalMinutes:     int(intervalMin.Int64),
+				Source:                    hbSource.String,
+			}
+		}
+		devices = append(devices, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate devices: %w", err)
+	}
+	return devices, nil
+}
+
+// QuerySessions loads all app, PiP, and media sessions overlapping [startMs, endMs).
+func (s *SQLiteStore) QuerySessions(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) ([]model.AppSession, []model.PipSession, []model.MediaSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	apps, err := s.queryAppSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pips, err := s.queryPipSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	media, err := s.queryMediaSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return apps, pips, media, nil
+}
+
+func (s *SQLiteStore) queryAppSessionsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (apps []model.AppSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, package_name, app_label, start_ms, end_ms, category
+		 FROM app_sessions
+		 WHERE device_id = ? AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query app sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close app session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var a model.AppSession
+		if err := rows.Scan(&a.ID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
+			return nil, fmt.Errorf("scan app session: %w", err)
+		}
+		apps = append(apps, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate app sessions: %w", err)
+	}
+	return apps, nil
+}
+
+func (s *SQLiteStore) queryPipSessionsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (pips []model.PipSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source
+		 FROM pip_sessions
+		 WHERE device_id = ? AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query pip sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close pip session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var p model.PipSession
+		if err := rows.Scan(
+			&p.ID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
+			&p.StartMs, &p.EndMs, &p.Source,
+		); err != nil {
+			return nil, fmt.Errorf("scan pip session: %w", err)
+		}
+		pips = append(pips, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pip sessions: %w", err)
+	}
+	return pips, nil
+}
+
+func (s *SQLiteStore) queryMediaSessionsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (media []model.MediaSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output
+		 FROM media_sessions
+		 WHERE device_id = ? AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query media sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close media session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var m model.MediaSession
+		if err := rows.Scan(
+			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
+			&m.ScreenState, &m.AudioOutput,
+		); err != nil {
+			return nil, fmt.Errorf("scan media session: %w", err)
+		}
+		media = append(media, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate media sessions: %w", err)
+	}
+	return media, nil
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
+
+// ListProfiles returns all profiles with their assigned devices sorted by display name.
+func (s *SQLiteStore) ListProfiles(ctx context.Context) (profiles []model.Profile, retErr error) {
+	devices, err := s.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT profile_id, display_name, created_at_ms
+		 FROM profiles
+		 ORDER BY display_name COLLATE NOCASE ASC, profile_id ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profiles: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile rows: %w", closeErr)
+		}
+	}()
+
+	byProfile := make(map[string][]model.DeviceSummary)
+	for _, d := range devices {
+		if d.ProfileID != "" {
+			byProfile[d.ProfileID] = append(byProfile[d.ProfileID], d)
+		}
+	}
+
+	profiles = []model.Profile{}
+	for rows.Next() {
+		var p model.Profile
+		if err := rows.Scan(&p.ProfileID, &p.DisplayName, &p.CreatedAtMs); err != nil {
+			return nil, fmt.Errorf("scan profile: %w", err)
+		}
+		if assigned := byProfile[p.ProfileID]; len(assigned) > 0 {
+			p.Devices = assigned
+		} else {
+			p.Devices = []model.DeviceSummary{}
+		}
+		profiles = append(profiles, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate profiles: %w", err)
+	}
+	return profiles, nil
+}
+
+// UpsertProfile creates or renames a profile.
+func (s *SQLiteStore) UpsertProfile(ctx context.Context, profileID, displayName string, nowMs int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO profiles(profile_id, display_name, created_at_ms)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(profile_id) DO UPDATE SET display_name = excluded.display_name`,
+		profileID, displayName, nowMs,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert profile: %w", err)
+	}
+	return nil
+}
+
+// DeleteProfile unassigns all devices from profileID and deletes the profile.
+func (s *SQLiteStore) DeleteProfile(ctx context.Context, profileID string) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE devices SET profile_id = '' WHERE profile_id = ?`,
+		profileID,
+	); err != nil {
+		return fmt.Errorf("unassign profile devices: %w", err)
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM profiles WHERE profile_id = ?`,
+		profileID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete profile: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read deleted profile rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+// AssignDeviceProfile links deviceID to profileID, or unassigns it when profileID is empty.
+func (s *SQLiteStore) AssignDeviceProfile(ctx context.Context, deviceID, profileID string) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
+
+	if profileID != "" {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM profiles WHERE profile_id = ?`, profileID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("query profile: %w", err)
+		}
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE devices SET profile_id = ? WHERE device_id = ?`,
+		profileID, deviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("assign device profile: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read assigned device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+// QueryProfileSessions loads all sessions across every device assigned to profileID overlapping [startMs, endMs).
+func (s *SQLiteStore) QueryProfileSessions(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) ([]model.AppSession, []model.PipSession, []model.MediaSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var exists int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM profiles WHERE profile_id = ?`, profileID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("query profile: %w", err)
+	}
+
+	apps, err := s.queryProfileAppSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pips, err := s.queryProfilePipSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	media, err := s.queryProfileMediaSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return apps, pips, media, nil
+}
+
+func (s *SQLiteStore) queryProfileAppSessionsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (apps []model.AppSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT a.id, a.package_name, a.app_label, a.start_ms, a.end_ms, a.category
+		 FROM app_sessions a
+		 INNER JOIN devices d ON d.device_id = a.device_id
+		 WHERE d.profile_id = ? AND a.end_ms > ? AND a.start_ms < ?
+		 ORDER BY a.start_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile app sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile app session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var a model.AppSession
+		if err := rows.Scan(&a.ID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
+			return nil, fmt.Errorf("scan profile app session: %w", err)
+		}
+		apps = append(apps, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate profile app sessions: %w", err)
+	}
+	return apps, nil
+}
+
+func (s *SQLiteStore) queryProfilePipSessionsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (pips []model.PipSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT p.id, p.pip_package, p.pip_app_label, p.under_package, p.under_app_label, p.start_ms, p.end_ms, p.source
+		 FROM pip_sessions p
+		 INNER JOIN devices d ON d.device_id = p.device_id
+		 WHERE d.profile_id = ? AND p.end_ms > ? AND p.start_ms < ?
+		 ORDER BY p.start_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile pip sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile pip session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var p model.PipSession
+		if err := rows.Scan(
+			&p.ID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
+			&p.StartMs, &p.EndMs, &p.Source,
+		); err != nil {
+			return nil, fmt.Errorf("scan profile pip session: %w", err)
+		}
+		pips = append(pips, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate profile pip sessions: %w", err)
+	}
+	return pips, nil
+}
+
+func (s *SQLiteStore) queryProfileMediaSessionsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (media []model.MediaSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT m.id, m.package_name, m.app_label, m.start_ms, m.end_ms, m.screen_state, m.audio_output
+		 FROM media_sessions m
+		 INNER JOIN devices d ON d.device_id = m.device_id
+		 WHERE d.profile_id = ? AND m.end_ms > ? AND m.start_ms < ?
+		 ORDER BY m.start_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile media sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile media session rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var m model.MediaSession
+		if err := rows.Scan(
+			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
+			&m.ScreenState, &m.AudioOutput,
+		); err != nil {
+			return nil, fmt.Errorf("scan profile media session: %w", err)
+		}
+		media = append(media, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate profile media sessions: %w", err)
+	}
+	return media, nil
+}
+
+// RecordServerCheckin stores a live server contact for deviceID (or resolves deviceID by clientCertCN).
+func (s *SQLiteStore) RecordServerCheckin(
+	ctx context.Context,
+	deviceID, endpoint, clientCertCN string,
+	receivedAtMs int64,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := deviceID
+	if targetID == "" && clientCertCN != "" {
+		err := s.db.QueryRowContext(
+			ctx,
+			`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
+			clientCertCN,
+		).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("resolve device by cert cn: %w", err)
+		}
+	}
+	if targetID == "" {
+		return nil
+	}
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO server_checkins(device_id, received_at_ms, endpoint, client_cert_cn)
+		 VALUES (?, ?, ?, ?)`,
+		targetID, receivedAtMs, endpoint, clientCertCN,
+	); err != nil {
+		return fmt.Errorf("record server checkin: %w", err)
+	}
+	return nil
+}
+
+const healthLookaroundMs = 24 * 60 * 60 * 1000
+
+// QueryHealth loads device heartbeats (with boundary lookaround) and live server contacts for [startMs, endMs).
+func (s *SQLiteStore) QueryHealth(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) ([]model.Heartbeat, []model.ServerCheckin, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	hbs, err := s.queryHeartbeatsLocked(ctx, deviceID, startMs-healthLookaroundMs, endMs+healthLookaroundMs)
+	if err != nil {
+		return nil, nil, err
+	}
+	checkins, err := s.queryCheckinsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return hbs, checkins, nil
+}
+
+// QueryProfileHealth loads heartbeats and live server contacts across all devices in profileID.
+func (s *SQLiteStore) QueryProfileHealth(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) ([]model.Heartbeat, []model.ServerCheckin, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	hbs, err := s.queryProfileHeartbeatsLocked(ctx, profileID, startMs-healthLookaroundMs, endMs+healthLookaroundMs)
+	if err != nil {
+		return nil, nil, err
+	}
+	checkins, err := s.queryProfileCheckinsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return hbs, checkins, nil
+}
+
+func (s *SQLiteStore) queryHeartbeatsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (hbs []model.Heartbeat, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT timestamp_ms, usage_access_granted, notification_access_granted,
+		        accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+		        device_model, report_interval_minutes, source
+		 FROM heartbeats
+		 WHERE device_id = ? AND timestamp_ms >= ? AND timestamp_ms <= ?
+		 ORDER BY timestamp_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query heartbeats: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close heartbeat rows: %w", closeErr)
+		}
+	}()
+	return scanHeartbeats(rows)
+}
+
+func (s *SQLiteStore) queryProfileHeartbeatsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (hbs []model.Heartbeat, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT h.timestamp_ms, h.usage_access_granted, h.notification_access_granted,
+		        h.accessibility_enabled, h.battery_opt_ignored, h.app_version, h.android_sdk,
+		        h.device_model, h.report_interval_minutes, h.source
+		 FROM heartbeats h
+		 INNER JOIN devices d ON d.device_id = h.device_id
+		 WHERE d.profile_id = ? AND h.timestamp_ms >= ? AND h.timestamp_ms <= ?
+		 ORDER BY h.timestamp_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile heartbeats: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile heartbeat rows: %w", closeErr)
+		}
+	}()
+	return scanHeartbeats(rows)
+}
+
+func scanHeartbeats(rows *sql.Rows) ([]model.Heartbeat, error) {
+	var out []model.Heartbeat
+	for rows.Next() {
+		var hb model.Heartbeat
+		var usage, notif, access, batt int
+		if err := rows.Scan(
+			&hb.TimestampMs, &usage, &notif, &access, &batt,
+			&hb.AppVersion, &hb.AndroidSDK, &hb.DeviceModel,
+			&hb.ReportIntervalMinutes, &hb.Source,
+		); err != nil {
+			return nil, fmt.Errorf("scan heartbeat: %w", err)
+		}
+		hb.UsageAccessGranted = usage != 0
+		hb.NotificationAccessGranted = notif != 0
+		hb.AccessibilityEnabled = access != 0
+		hb.BatteryOptIgnored = batt != 0
+		out = append(out, hb)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate heartbeats: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) queryCheckinsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (checkins []model.ServerCheckin, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT device_id, received_at_ms, endpoint, client_cert_cn
+		 FROM server_checkins
+		 WHERE device_id = ? AND received_at_ms >= ? AND received_at_ms < ?
+		 ORDER BY received_at_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query server checkins: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close server checkin rows: %w", closeErr)
+		}
+	}()
+	return scanCheckins(rows)
+}
+
+func (s *SQLiteStore) queryProfileCheckinsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (checkins []model.ServerCheckin, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT c.device_id, c.received_at_ms, c.endpoint, c.client_cert_cn
+		 FROM server_checkins c
+		 INNER JOIN devices d ON d.device_id = c.device_id
+		 WHERE d.profile_id = ? AND c.received_at_ms >= ? AND c.received_at_ms < ?
+		 ORDER BY c.received_at_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile server checkins: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile server checkin rows: %w", closeErr)
+		}
+	}()
+	return scanCheckins(rows)
+}
+
+func scanCheckins(rows *sql.Rows) ([]model.ServerCheckin, error) {
+	var out []model.ServerCheckin
+	for rows.Next() {
+		var ck model.ServerCheckin
+		if err := rows.Scan(&ck.DeviceID, &ck.ReceivedAtMs, &ck.Endpoint, &ck.ClientCertCN); err != nil {
+			return nil, fmt.Errorf("scan server checkin: %w", err)
+		}
+		out = append(out, ck)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate server checkins: %w", err)
+	}
+	return out, nil
+}
+
+// CreatePairingToken stores a hashed one-time pairing token with an expiration timestamp.
+func (s *SQLiteStore) CreatePairingToken(
+	ctx context.Context,
+	tokenHash, restrictedDeviceID string,
+	createdAtMs, expiresAtMs int64,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO pairing_tokens(token_hash, device_id, created_at_ms, expires_at_ms, used_at_ms)
+		 VALUES (?, ?, ?, ?, 0)`,
+		tokenHash, restrictedDeviceID, createdAtMs, expiresAtMs,
+	); err != nil {
+		return fmt.Errorf("insert pairing token: %w", err)
+	}
+	return nil
+}
+
+// CompletePairing consumes a one-time pairing token and binds a hardware public key to deviceID.
+func (s *SQLiteStore) CompletePairing(
+	ctx context.Context,
+	tokenHash, deviceID, deviceLabel, clientCertCN string,
+	spkiDER []byte,
+	keyFingerprint string,
+	hardwareBacked bool,
+	attestationJSON string,
+	nowMs int64,
+) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
+
+	var restrictedDevice string
+	var expiresAt, usedAt int64
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT device_id, expires_at_ms, used_at_ms FROM pairing_tokens WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(&restrictedDevice, &expiresAt, &usedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInvalidPairingToken
+	}
+	if err != nil {
+		return fmt.Errorf("query pairing token: %w", err)
+	}
+	if usedAt != 0 || nowMs > expiresAt {
+		return ErrInvalidPairingToken
+	}
+	if restrictedDevice != "" && restrictedDevice != deviceID {
+		return ErrInvalidPairingToken
+	}
+
+	var existingKey int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM device_keys WHERE device_id = ?`, deviceID).Scan(&existingKey)
+	if err == nil {
+		return ErrAlreadyPaired
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check existing device key: %w", err)
+	}
+
+	if clientCertCN != "" {
+		var existingCN string
+		err := tx.QueryRowContext(ctx, `SELECT client_cert_cn FROM devices WHERE device_id = ?`, deviceID).Scan(&existingCN)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("query device owner: %w", err)
+		}
+		if err == nil && existingCN != "" && existingCN != clientCertCN {
+			return ErrDeviceOwnerMismatch
+		}
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE pairing_tokens SET used_at_ms = ? WHERE token_hash = ?`,
+		nowMs, tokenHash,
+	); err != nil {
+		return fmt.Errorf("consume pairing token: %w", err)
+	}
+
+	label := deviceLabel
+	if label == "" {
+		label = deviceID
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(device_id) DO UPDATE SET
+			device_label = excluded.device_label,
+			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
+			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms)`,
+		deviceID, label, clientCertCN, nowMs,
+	); err != nil {
+		return fmt.Errorf("upsert paired device: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO device_keys(
+			device_id, public_key_spki, key_fingerprint, hardware_backed,
+			attestation_json, paired_at_ms, last_seq
+		) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		deviceID, spkiDER, keyFingerprint, boolToInt(hardwareBacked), attestationJSON, nowMs,
+	); err != nil {
+		return fmt.Errorf("insert device key: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+// GetDeviceKey loads the paired public key record for deviceID.
+func (s *SQLiteStore) GetDeviceKey(ctx context.Context, deviceID string) (*model.DeviceKeyRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var rec model.DeviceKeyRecord
+	var hw int
+	var lastSeq int64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT device_id, public_key_spki, key_fingerprint, hardware_backed, attestation_json, paired_at_ms, last_seq
+		 FROM device_keys
+		 WHERE device_id = ?`,
+		deviceID,
+	).Scan(&rec.DeviceID, &rec.PublicKeySPKI, &rec.KeyFingerprint, &hw, &rec.AttestationJSON, &rec.PairedAtMs, &lastSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query device key: %w", err)
+	}
+	rec.HardwareBacked = hw != 0
+	if lastSeq > 0 {
+		rec.LastSeq = uint64(lastSeq)
+	}
+	return &rec, nil
+}
+
+// RevokeDevicePairing deletes the hardware key binding for deviceID so an operator can re-pair it.
+func (s *SQLiteStore) RevokeDevicePairing(ctx context.Context, deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(ctx, `DELETE FROM device_keys WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return fmt.Errorf("delete device key: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read revoked key rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RecordTamperEvent appends a security alert for a rejected signature, replay, or pairing attempt.
+func (s *SQLiteStore) RecordTamperEvent(
+	ctx context.Context,
+	deviceID, eventType, details string,
+	nowMs int64,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+		 VALUES (?, ?, ?, ?)`,
+		deviceID, nowMs, eventType, details,
+	); err != nil {
+		return fmt.Errorf("insert tamper event: %w", err)
+	}
+	return nil
+}
+
+// ListTamperEvents returns recent tamper events sorted newest first.
+func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) (events []model.TamperEvent, retErr error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, device_id, timestamp_ms, event_type, details
+		 FROM tamper_events
+		 ORDER BY timestamp_ms DESC, id DESC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query tamper events: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close tamper event rows: %w", closeErr)
+		}
+	}()
+
+	events = []model.TamperEvent{}
+	for rows.Next() {
+		var ev model.TamperEvent
+		if err := rows.Scan(&ev.ID, &ev.DeviceID, &ev.TimestampMs, &ev.EventType, &ev.Details); err != nil {
+			return nil, fmt.Errorf("scan tamper event: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tamper events: %w", err)
+	}
+	return events, nil
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,808 @@
+// Package httpapi serves the public ingest endpoint and the private dashboard API.
+package httpapi
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"phone_mon/server/internal/aggregate"
+	"phone_mon/server/internal/deviceauth"
+	"phone_mon/server/internal/model"
+	"phone_mon/server/internal/storage"
+)
+
+const (
+	headerDeviceID  = "X-PhoneMon-Device-Id"
+	headerTimestamp = "X-PhoneMon-Timestamp"
+	headerSeq       = "X-PhoneMon-Seq"
+	headerSignature = "X-PhoneMon-Signature"
+
+	pairingTokenTTLMs = 10 * 60 * 1000
+	maxPairBodyBytes  = 64 * 1024
+)
+
+// Config holds HTTP handler dependencies and routing options.
+type Config struct {
+	Store             storage.Store
+	StaticFS          fs.FS
+	IngestPrefix      string
+	ClientCertHeader  string
+	RequireCertHeader bool
+	RequireDeviceSig  bool
+	Now               func() time.Time
+}
+
+// NewHandler constructs the root HTTP handler with separated ingest and dashboard routes.
+func NewHandler(cfg Config) http.Handler {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	prefix := normalizePrefix(cfg.IngestPrefix)
+	certHeader := strings.TrimSpace(cfg.ClientCertHeader)
+
+	mux := http.NewServeMux()
+
+	// Public ingest routes intended for reverse proxy exposure behind mTLS.
+	mux.HandleFunc(prefix+"/pair", handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
+	mux.HandleFunc(prefix+"/report", handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now))
+	mux.HandleFunc(prefix+"/ping", handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
+
+	// Private dashboard API routes intended for LAN-only access.
+	mux.HandleFunc("/api/v1/devices", handleListDevices(cfg.Store))
+	mux.HandleFunc("/api/v1/devices/profile", handleAssignDeviceProfile(cfg.Store))
+	mux.HandleFunc("/api/v1/devices/pairing", handleRevokeDevicePairing(cfg.Store))
+	mux.HandleFunc("/api/v1/pairing/start", handleStartPairing(cfg.Store, cfg.Now))
+	mux.HandleFunc("/api/v1/tamper", handleListTamperEvents(cfg.Store))
+	mux.HandleFunc("/api/v1/profiles", handleProfiles(cfg.Store, cfg.Now))
+	mux.HandleFunc("/api/v1/timeline", handleTimeline(cfg.Store))
+
+	if cfg.StaticFS != nil {
+		mux.Handle("/", http.FileServer(http.FS(cfg.StaticFS)))
+	}
+
+	return securityHeaders(mux)
+}
+
+func normalizePrefix(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/ingest/v1"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func handleIngestPing(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		cn, errStatus, errMsg := extractClientCertCN(r, certHeader, requireCert)
+		if errStatus != 0 {
+			writeJSONError(w, errStatus, errMsg)
+			return
+		}
+		deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+		if deviceID != "" && !model.ValidDeviceID(deviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		pairedVerified := false
+		if sigHeader := strings.TrimSpace(r.Header.Get(headerSignature)); sigHeader != "" && store != nil {
+			hdrDeviceID := strings.TrimSpace(r.Header.Get(headerDeviceID))
+			if hdrDeviceID == "" {
+				hdrDeviceID = deviceID
+			}
+			if !model.ValidDeviceID(hdrDeviceID) {
+				writeJSONError(w, http.StatusUnauthorized, "signed ping omits a valid device_id")
+				return
+			}
+			_, errStatus, errMsg := verifySignedRequest(r, store, hdrDeviceID, nil, now().UnixMilli())
+			if errStatus != 0 {
+				writeJSONError(w, errStatus, errMsg)
+				return
+			}
+			pairedVerified = true
+			if deviceID == "" {
+				deviceID = hdrDeviceID
+			}
+		}
+		if store != nil {
+			if err := store.RecordServerCheckin(r.Context(), deviceID, "ping", cn, now().UnixMilli()); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to record check-in")
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":          "ok",
+			"client_cert_cn":  cn,
+			"paired_verified": pairedVerified,
+		})
+	}
+}
+
+func handleIngestPair(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		cn, errStatus, errMsg := extractClientCertCN(r, certHeader, requireCert)
+		if errStatus != 0 {
+			writeJSONError(w, errStatus, errMsg)
+			return
+		}
+
+		var req model.PairRequest
+		if status, msg := decodeSingleJSON(w, r, maxPairBodyBytes, &req); status != 0 {
+			writeJSONError(w, status, msg)
+			return
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		req.DeviceLabel = strings.TrimSpace(req.DeviceLabel)
+		req.PairingToken = strings.TrimSpace(req.PairingToken)
+		if !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if len(req.DeviceLabel) > 128 {
+			writeJSONError(w, http.StatusBadRequest, "device_label must not exceed 128 characters")
+			return
+		}
+		if req.PairingToken == "" {
+			writeJSONError(w, http.StatusBadRequest, "pairing_token is required")
+			return
+		}
+		nowMs := now().UnixMilli()
+		if absInt64(nowMs-req.TimestampMs) > deviceauth.MaxClockSkewMs {
+			recordTamperBestEffort(r, store, req.DeviceID, "pair_clock_skew", "pairing timestamp outside allowed window", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "pairing timestamp exceeds allowed clock skew")
+			return
+		}
+
+		spkiDER, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.PublicKeySPKIB64))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "public_key_spki_b64 contains invalid base64")
+			return
+		}
+		pubKey, err := deviceauth.ParseECDSAP256PublicKey(spkiDER)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sigDER, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.SignatureB64))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "signature_b64 contains invalid base64")
+			return
+		}
+
+		tokenHash := deviceauth.HashToken(req.PairingToken)
+		spkiHash := deviceauth.SHA256Hex(spkiDER)
+		canonical := deviceauth.CanonicalPairPayload(req.DeviceID, tokenHash, req.TimestampMs, spkiHash)
+		if !deviceauth.VerifySignature(pubKey, canonical, sigDER) {
+			recordTamperBestEffort(r, store, req.DeviceID, "pair_invalid_sig", "proof-of-possession signature failed", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "pairing signature verification failed")
+			return
+		}
+
+		attestJSON := ""
+		if len(req.AttestationChainB64) > 0 && len(req.AttestationChainB64) <= 10 {
+			if raw, err := json.Marshal(req.AttestationChainB64); err == nil {
+				attestJSON = string(raw)
+			}
+		}
+
+		fingerprint := deviceauth.KeyFingerprint(spkiDER)
+		if err := store.CompletePairing(
+			r.Context(),
+			tokenHash,
+			req.DeviceID,
+			req.DeviceLabel,
+			cn,
+			spkiDER,
+			fingerprint,
+			req.HardwareBacked,
+			attestJSON,
+			nowMs,
+		); err != nil {
+			if errors.Is(err, storage.ErrInvalidPairingToken) {
+				recordTamperBestEffort(r, store, req.DeviceID, "pair_invalid_token", "invalid, expired, or reused pairing token", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "pairing token is invalid, expired, or used")
+				return
+			}
+			if errors.Is(err, storage.ErrAlreadyPaired) {
+				recordTamperBestEffort(r, store, req.DeviceID, "pair_already_paired", "re-pairing attempted on paired device", nowMs)
+				writeJSONError(w, http.StatusConflict, "device is already paired")
+				return
+			}
+			if errors.Is(err, storage.ErrDeviceOwnerMismatch) {
+				recordTamperBestEffort(r, store, req.DeviceID, "pair_cert_mismatch", "client cert CN does not own device_id", nowMs)
+				writeJSONError(w, http.StatusForbidden, "client certificate does not own device_id")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to complete pairing")
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":          "paired",
+			"device_id":       req.DeviceID,
+			"key_fingerprint": fingerprint,
+			"hardware_backed": req.HardwareBacked,
+		})
+	}
+}
+
+func handleIngestReport(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		cn, errStatus, errMsg := extractClientCertCN(r, certHeader, requireCert)
+		if errStatus != 0 {
+			writeJSONError(w, errStatus, errMsg)
+			return
+		}
+
+		body := http.MaxBytesReader(w, r.Body, model.MaxBatchBytes)
+		defer func() {
+			// Request body close errors do not affect an already decoded or rejected response.
+			_ = body.Close()
+		}()
+
+		rawBody, err := io.ReadAll(body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds the size limit")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "server failed to read request body")
+			return
+		}
+
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		dec.DisallowUnknownFields()
+
+		var batch model.ReportBatch
+		if err := dec.Decode(&batch); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "request body contains invalid JSON")
+			return
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "request body must contain one JSON object")
+			return
+		}
+		if err := batch.Validate(); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		nowMs := now().UnixMilli()
+		needSig := requireDeviceSig
+		if !needSig {
+			if _, keyErr := store.GetDeviceKey(r.Context(), batch.DeviceID); keyErr == nil {
+				needSig = true
+			}
+		}
+
+		var (
+			inserted bool
+		)
+		if needSig {
+			seq, sigStatus, sigMsg := verifySignedRequest(r, store, batch.DeviceID, rawBody, nowMs)
+			if sigStatus != 0 {
+				writeJSONError(w, sigStatus, sigMsg)
+				return
+			}
+			inserted, err = store.SaveSignedBatch(r.Context(), batch, cn, nowMs, seq)
+		} else {
+			inserted, err = store.SaveBatch(r.Context(), batch, cn, nowMs)
+		}
+		if err != nil {
+			if errors.Is(err, storage.ErrDeviceOwnerMismatch) {
+				recordTamperBestEffort(r, store, batch.DeviceID, "report_cert_mismatch", "client cert CN does not own device_id", nowMs)
+				writeJSONError(w, http.StatusForbidden, "client certificate does not own device_id")
+				return
+			}
+			if errors.Is(err, storage.ErrSequenceReplay) {
+				recordTamperBestEffort(r, store, batch.DeviceID, "report_seq_replay", "sequence number is not newer than last accepted sequence", nowMs)
+				writeJSONError(w, http.StatusConflict, "request sequence number is replayed or rolled back")
+				return
+			}
+			if errors.Is(err, storage.ErrNotFound) {
+				recordTamperBestEffort(r, store, batch.DeviceID, "report_unpaired", "device is not paired with a hardware key", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "device is not paired")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to store the report batch")
+			return
+		}
+		status := "accepted"
+		if !inserted {
+			status = "duplicate"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   status,
+			"batch_id": batch.BatchID,
+		})
+	}
+}
+
+func verifySignedRequest(
+	r *http.Request,
+	store storage.Store,
+	deviceID string,
+	rawBody []byte,
+	nowMs int64,
+) (uint64, int, string) {
+	hdrDev := strings.TrimSpace(r.Header.Get(headerDeviceID))
+	if hdrDev != "" && hdrDev != deviceID {
+		recordTamperBestEffort(r, store, deviceID, "sig_device_mismatch", "header device_id differs from payload device_id", nowMs)
+		return 0, http.StatusUnauthorized, "signed device_id does not match payload"
+	}
+	tsRaw := strings.TrimSpace(r.Header.Get(headerTimestamp))
+	seqRaw := strings.TrimSpace(r.Header.Get(headerSeq))
+	sigRaw := strings.TrimSpace(r.Header.Get(headerSignature))
+	if tsRaw == "" || seqRaw == "" || sigRaw == "" {
+		recordTamperBestEffort(r, store, deviceID, "sig_missing", "request omits required device signature headers", nowMs)
+		return 0, http.StatusUnauthorized, "request omits required device signature headers"
+	}
+	tsMs, err := strconv.ParseInt(tsRaw, 10, 64)
+	if err != nil || absInt64(nowMs-tsMs) > deviceauth.MaxClockSkewMs {
+		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", "signed timestamp outside allowed skew", nowMs)
+		return 0, http.StatusUnauthorized, "signed timestamp exceeds allowed clock skew"
+	}
+	seq, err := strconv.ParseUint(seqRaw, 10, 64)
+	if err != nil || seq == 0 {
+		recordTamperBestEffort(r, store, deviceID, "sig_invalid_seq", "sequence header is not a positive integer", nowMs)
+		return 0, http.StatusUnauthorized, "request sequence header is invalid"
+	}
+	sigDER, err := base64.StdEncoding.DecodeString(sigRaw)
+	if err != nil {
+		recordTamperBestEffort(r, store, deviceID, "sig_invalid_b64", "signature header contains invalid base64", nowMs)
+		return 0, http.StatusUnauthorized, "request signature contains invalid base64"
+	}
+
+	keyRec, err := store.GetDeviceKey(r.Context(), deviceID)
+	if errors.Is(err, storage.ErrNotFound) {
+		recordTamperBestEffort(r, store, deviceID, "sig_unpaired", "device is not paired with a hardware key", nowMs)
+		return 0, http.StatusUnauthorized, "device is not paired"
+	}
+	if err != nil {
+		return 0, http.StatusInternalServerError, "server failed to load device key"
+	}
+	pubKey, err := deviceauth.ParseECDSAP256PublicKey(keyRec.PublicKeySPKI)
+	if err != nil {
+		return 0, http.StatusInternalServerError, "stored device key is invalid"
+	}
+
+	bodyHash := deviceauth.SHA256Hex(rawBody)
+	canonical := deviceauth.CanonicalRequestPayload(r.Method, r.URL.Path, deviceID, tsMs, seq, bodyHash)
+	if !deviceauth.VerifySignature(pubKey, canonical, sigDER) {
+		recordTamperBestEffort(r, store, deviceID, "sig_invalid", "ECDSA P-256 signature verification failed", nowMs)
+		return 0, http.StatusUnauthorized, "device signature verification failed"
+	}
+	return seq, 0, ""
+}
+
+func recordTamperBestEffort(r *http.Request, store storage.Store, deviceID, eventType, details string, nowMs int64) {
+	if store == nil {
+		return
+	}
+	// Audit logging failure must not alter the primary authentication rejection response.
+	_ = store.RecordTamperEvent(r.Context(), deviceID, eventType, details, nowMs)
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func handleStartPairing(store storage.Store, now func() time.Time) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		var req struct {
+			DeviceID string `json:"device_id"`
+		}
+		if r.ContentLength != 0 {
+			if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+				writeJSONError(w, status, msg)
+				return
+			}
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		if req.DeviceID != "" && !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		plain, hash, err := deviceauth.GeneratePairingToken()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to generate pairing token")
+			return
+		}
+		nowMs := now().UnixMilli()
+		expiresAtMs := nowMs + pairingTokenTTLMs
+		if err := store.CreatePairingToken(r.Context(), hash, req.DeviceID, nowMs, expiresAtMs); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to store pairing token")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"pairing_token": plain,
+			"device_id":     req.DeviceID,
+			"expires_at_ms": expiresAtMs,
+		})
+	}
+}
+
+func handleRevokeDevicePairing(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			w.Header().Set("Allow", http.MethodDelete)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the DELETE method")
+			return
+		}
+		deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+		if !model.ValidDeviceID(deviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if err := store.RevokeDevicePairing(r.Context(), deviceID); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "paired device does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to revoke device pairing")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "unpaired",
+			"device_id": deviceID,
+		})
+	}
+}
+
+func handleListTamperEvents(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		events, err := store.ListTamperEvents(r.Context(), 50)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load tamper events")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"events": events,
+		})
+	}
+}
+
+func handleListDevices(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		devices, err := store.ListDevices(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load devices")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"devices": devices,
+		})
+	}
+}
+
+const maxControlBodyBytes = 16 * 1024
+
+func decodeSingleJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) (int, string) {
+	body := http.MaxBytesReader(w, r.Body, limit)
+	defer func() {
+		// Request body close errors do not affect an already decoded or rejected response.
+		_ = body.Close()
+	}()
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "request body exceeds the size limit"
+		}
+		return http.StatusBadRequest, "request body contains invalid JSON"
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "request body exceeds the size limit"
+		}
+		return http.StatusBadRequest, "request body must contain one JSON object"
+	}
+	return 0, ""
+}
+
+func handleProfiles(store storage.Store, now func() time.Time) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			profiles, err := store.ListProfiles(r.Context())
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to load profiles")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+		case http.MethodPost:
+			var req struct {
+				ProfileID   string `json:"profile_id"`
+				DisplayName string `json:"display_name"`
+			}
+			if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+				writeJSONError(w, status, msg)
+				return
+			}
+			req.ProfileID = strings.TrimSpace(req.ProfileID)
+			req.DisplayName = strings.TrimSpace(req.DisplayName)
+			if !model.ValidProfileID(req.ProfileID) {
+				writeJSONError(w, http.StatusBadRequest, "profile_id must match [a-zA-Z0-9._-]{1,64}")
+				return
+			}
+			if err := model.ValidateProfileName(req.DisplayName); err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err := store.UpsertProfile(r.Context(), req.ProfileID, req.DisplayName, now().UnixMilli()); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to save the profile")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":       "saved",
+				"profile_id":   req.ProfileID,
+				"display_name": req.DisplayName,
+			})
+		case http.MethodDelete:
+			profileID := strings.TrimSpace(r.URL.Query().Get("profile_id"))
+			if !model.ValidProfileID(profileID) {
+				writeJSONError(w, http.StatusBadRequest, "profile_id must match [a-zA-Z0-9._-]{1,64}")
+				return
+			}
+			if err := store.DeleteProfile(r.Context(), profileID); err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					writeJSONError(w, http.StatusNotFound, "profile does not exist")
+					return
+				}
+				writeJSONError(w, http.StatusInternalServerError, "server failed to delete the profile")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":     "deleted",
+				"profile_id": profileID,
+			})
+		default:
+			w.Header().Set("Allow", "GET, POST, DELETE")
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires GET, POST, or DELETE")
+		}
+	}
+}
+
+func handleAssignDeviceProfile(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		var req struct {
+			DeviceID  string `json:"device_id"`
+			ProfileID string `json:"profile_id"`
+		}
+		if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+			writeJSONError(w, status, msg)
+			return
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		req.ProfileID = strings.TrimSpace(req.ProfileID)
+		if !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if req.ProfileID != "" && !model.ValidProfileID(req.ProfileID) {
+			writeJSONError(w, http.StatusBadRequest, "profile_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if err := store.AssignDeviceProfile(r.Context(), req.DeviceID, req.ProfileID); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "device or profile does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to assign the device")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "assigned",
+			"device_id":  req.DeviceID,
+			"profile_id": req.ProfileID,
+		})
+	}
+}
+
+func handleTimeline(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		q := r.URL.Query()
+		deviceID := strings.TrimSpace(q.Get("device_id"))
+		profileID := strings.TrimSpace(q.Get("profile_id"))
+		if deviceID == "" && profileID == "" {
+			writeJSONError(w, http.StatusBadRequest, "query must include device_id or profile_id")
+			return
+		}
+		if deviceID != "" && profileID != "" {
+			writeJSONError(w, http.StatusBadRequest, "query must not include both device_id and profile_id")
+			return
+		}
+		if deviceID != "" && !model.ValidDeviceID(deviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if profileID != "" && !model.ValidProfileID(profileID) {
+			writeJSONError(w, http.StatusBadRequest, "profile_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		startMs, err := strconv.ParseInt(q.Get("start_ms"), 10, 64)
+		if err != nil || startMs <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "start_ms must be a positive integer")
+			return
+		}
+		endMs, err := strconv.ParseInt(q.Get("end_ms"), 10, 64)
+		if err != nil || endMs <= startMs {
+			writeJSONError(w, http.StatusBadRequest, "end_ms must exceed start_ms")
+			return
+		}
+		if endMs-startMs > 31*24*60*60*1000 {
+			writeJSONError(w, http.StatusBadRequest, "query range must not exceed 31 days")
+			return
+		}
+		bucketMin := 5
+		if raw := q.Get("bucket_minutes"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > 1440 {
+				writeJSONError(w, http.StatusBadRequest, "bucket_minutes must be between 1 and 1440")
+				return
+			}
+			bucketMin = parsed
+		}
+
+		var (
+			apps       []model.AppSession
+			pips       []model.PipSession
+			media      []model.MediaSession
+			heartbeats []model.Heartbeat
+			checkins   []model.ServerCheckin
+		)
+		if profileID != "" {
+			apps, pips, media, err = store.QueryProfileSessions(r.Context(), profileID, startMs, endMs)
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "profile does not exist")
+				return
+			}
+			if err == nil {
+				heartbeats, checkins, err = store.QueryProfileHealth(r.Context(), profileID, startMs, endMs)
+			}
+		} else {
+			apps, pips, media, err = store.QuerySessions(r.Context(), deviceID, startMs, endMs)
+			if err == nil {
+				heartbeats, checkins, err = store.QueryHealth(r.Context(), deviceID, startMs, endMs)
+			}
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
+			return
+		}
+		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, apps, pips, media)
+		aggregate.AttachHealth(&summary, heartbeats, checkins)
+		writeJSON(w, http.StatusOK, summary)
+	}
+}
+
+func extractClientCertCN(r *http.Request, headerName string, required bool) (string, int, string) {
+	if headerName == "" {
+		if required {
+			return "", http.StatusUnauthorized, "request omits the client certificate header"
+		}
+		return "", 0, ""
+	}
+	vals := r.Header.Values(headerName)
+	if len(vals) > 1 {
+		return "", http.StatusBadRequest, "request includes duplicate client certificate headers"
+	}
+	if len(vals) == 0 {
+		if required {
+			return "", http.StatusUnauthorized, "request omits the client certificate header"
+		}
+		return "", 0, ""
+	}
+	cn := model.NormalizeClientCertCN(vals[0])
+	if cn == "" {
+		if required {
+			return "", http.StatusUnauthorized, "request omits the client certificate header"
+		}
+		return "", 0, ""
+	}
+	return cn, 0, ""
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusInternalServerError)
+		// Write errors after headers are sent cannot be recovered.
+		_, _ = w.Write([]byte(`{"error":"server failed to encode response"}` + "\n"))
+		return
+	}
+	data = append(data, '\n')
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	// Write errors after headers are sent cannot be recovered.
+	_, _ = w.Write(data)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

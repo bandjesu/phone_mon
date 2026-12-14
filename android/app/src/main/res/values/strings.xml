@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneMon</string>
+    <string name="accessibility_service_label">PhoneMon PiP Detector</string>
+    <string name="accessibility_service_description">PhoneMon reads only window bounds and package names to detect picture-in-picture windows. PhoneMon does not read screen text.</string>
+    <string name="notification_listener_label">PhoneMon Media Monitor</string>
+</resources>

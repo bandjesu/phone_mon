@@ -1,0 +1,613 @@
+// Package aggregate computes time-bucketed timelines and totals from raw sessions.
+package aggregate
+
+import (
+	"math"
+	"sort"
+
+	"phone_mon/server/internal/model"
+)
+
+const (
+	msPerMinute = 60 * 1000
+	// maxBuckets caps bucket allocation while covering 31 days at 1-minute resolution (44,640).
+	maxBuckets = 50000
+)
+
+type interval struct {
+	start int64
+	end   int64
+}
+
+// Bucket holds aggregated durations and health status for one fixed time window.
+type Bucket struct {
+	StartMs             int64            `json:"start_ms"`
+	EndMs               int64            `json:"end_ms"`
+	ScreenOnMs          int64            `json:"screen_on_ms"`
+	ForegroundMs        int64            `json:"foreground_ms"`
+	PipMs               int64            `json:"pip_ms"`
+	LockedMediaMs       int64            `json:"locked_media_ms"`
+	Status              string           `json:"status,omitempty"` // "alive", "degraded", or "missing"
+	HeartbeatCount      int              `json:"heartbeat_count"`
+	ServerCheckinCount  int              `json:"server_checkin_count"`
+	DisabledPermissions []string         `json:"disabled_permissions,omitempty"`
+	Apps                map[string]int64 `json:"apps,omitempty"`
+	PipApps             map[string]int64 `json:"pip_apps,omitempty"`
+	LockedApps          map[string]int64 `json:"locked_apps,omitempty"`
+}
+
+// AppTotal holds total duration for one application across the queried window.
+type AppTotal struct {
+	PackageName string `json:"package_name"`
+	AppLabel    string `json:"app_label"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// PipPairTotal holds total picture-in-picture duration for one app pair.
+type PipPairTotal struct {
+	PipPackage    string `json:"pip_package"`
+	PipAppLabel   string `json:"pip_app_label"`
+	UnderPackage  string `json:"under_package"`
+	UnderAppLabel string `json:"under_app_label"`
+	DurationMs    int64  `json:"duration_ms"`
+}
+
+// LockedMediaTotal holds total locked media duration per app and audio output.
+type LockedMediaTotal struct {
+	PackageName string `json:"package_name"`
+	AppLabel    string `json:"app_label"`
+	AudioOutput string `json:"audio_output"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// TimelineSummary contains bucketed usage data, health status, and totals for a time range.
+type TimelineSummary struct {
+	WindowStartMs       int64                `json:"window_start_ms"`
+	WindowEndMs         int64                `json:"window_end_ms"`
+	BucketMinutes       int                  `json:"bucket_minutes"`
+	TotalScreenOnMs     int64                `json:"total_screen_on_ms"`
+	TotalForegroundMs   int64                `json:"total_foreground_ms"`
+	TotalPipMs          int64                `json:"total_pip_ms"`
+	TotalLockedMediaMs  int64                `json:"total_locked_media_ms"`
+	TotalHeartbeats     int                  `json:"total_heartbeats"`
+	TotalServerCheckins int                  `json:"total_server_checkins"`
+	AliveBuckets        int                  `json:"alive_buckets"`
+	DegradedBuckets     int                  `json:"degraded_buckets"`
+	MissingBuckets      int                  `json:"missing_buckets"`
+	Buckets             []Bucket             `json:"buckets"`
+	AppTotals           []AppTotal           `json:"app_totals"`
+	PipTotals           []PipPairTotal       `json:"pip_totals"`
+	LockedMediaTotals   []LockedMediaTotal   `json:"locked_media_totals"`
+	PipSessions         []model.PipSession   `json:"pip_sessions"`
+	LockedSessions      []model.MediaSession `json:"locked_media_sessions"`
+}
+
+// BuildTimeline splits raw sessions into fixed-width buckets and computes totals.
+// BucketMinutes must be positive (for example 5 or 60).
+func BuildTimeline(
+	windowStartMs, windowEndMs int64,
+	bucketMinutes int,
+	appSessions []model.AppSession,
+	pipSessions []model.PipSession,
+	mediaSessions []model.MediaSession,
+) TimelineSummary {
+	if bucketMinutes <= 0 {
+		bucketMinutes = 5
+	}
+	if int64(bucketMinutes) > math.MaxInt64/msPerMinute {
+		return emptySummary(windowStartMs, windowEndMs, bucketMinutes)
+	}
+	if windowEndMs <= windowStartMs {
+		return emptySummary(windowStartMs, windowEndMs, bucketMinutes)
+	}
+
+	span := uint64(windowEndMs) - uint64(windowStartMs)
+	if span > math.MaxInt64 {
+		return emptySummary(windowStartMs, windowEndMs, bucketMinutes)
+	}
+
+	bucketMs := int64(bucketMinutes) * msPerMinute
+	ubucket := uint64(bucketMs)
+	ucount := span / ubucket
+	if span%ubucket != 0 {
+		ucount++
+	}
+	if ucount == 0 || ucount > maxBuckets {
+		return emptySummary(windowStartMs, windowEndMs, bucketMinutes)
+	}
+
+	count := int(ucount)
+	buckets := make([]Bucket, count)
+	for i := 0; i < count; i++ {
+		bStart := windowStartMs + int64(i)*bucketMs
+		bEnd := windowEndMs
+		if windowEndMs-bStart > bucketMs {
+			bEnd = bStart + bucketMs
+		}
+		buckets[i] = Bucket{
+			StartMs: bStart,
+			EndMs:   bEnd,
+		}
+	}
+
+	labels := make(map[string]string)
+
+	var screenOnIntervals []interval
+	var fgAll []interval
+	fgByPkg := make(map[string][]interval)
+
+	for _, s := range appSessions {
+		if s.AppLabel != "" {
+			labels[s.PackageName] = s.AppLabel
+		}
+		clippedStart, clippedEnd, ok := clip(s.StartMs, s.EndMs, windowStartMs, windowEndMs)
+		if !ok {
+			continue
+		}
+		iv := interval{start: clippedStart, end: clippedEnd}
+		if s.Category == "screen_on" {
+			screenOnIntervals = append(screenOnIntervals, iv)
+			continue
+		}
+		fgAll = append(fgAll, iv)
+		fgByPkg[s.PackageName] = append(fgByPkg[s.PackageName], iv)
+	}
+
+	var totalScreenOnMs int64
+	for _, iv := range mergeIntervals(screenOnIntervals) {
+		totalScreenOnMs += iv.end - iv.start
+		distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+			b.ScreenOnMs += overlap
+		})
+	}
+
+	var totalForegroundMs int64
+	for _, iv := range mergeIntervals(fgAll) {
+		totalForegroundMs += iv.end - iv.start
+		distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+			b.ForegroundMs += overlap
+		})
+	}
+
+	appTotalMap := make(map[string]int64, len(fgByPkg))
+	for pkg, ivs := range fgByPkg {
+		var pkgTotal int64
+		for _, iv := range mergeIntervals(ivs) {
+			pkgTotal += iv.end - iv.start
+			p := pkg
+			distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+				if b.Apps == nil {
+					b.Apps = make(map[string]int64)
+				}
+				b.Apps[p] += overlap
+			})
+		}
+		appTotalMap[pkg] = pkgTotal
+	}
+
+	type pipKey struct {
+		pip   string
+		under string
+	}
+	var pipAll []interval
+	pipByPkg := make(map[string][]interval)
+	pipByPair := make(map[pipKey][]interval)
+	var clippedPip []model.PipSession
+
+	for _, s := range pipSessions {
+		if s.PipAppLabel != "" {
+			labels[s.PipPackage] = s.PipAppLabel
+		}
+		if s.UnderPackage != "" && s.UnderAppLabel != "" {
+			labels[s.UnderPackage] = s.UnderAppLabel
+		}
+		clippedStart, clippedEnd, ok := clip(s.StartMs, s.EndMs, windowStartMs, windowEndMs)
+		if !ok {
+			continue
+		}
+		iv := interval{start: clippedStart, end: clippedEnd}
+		pipAll = append(pipAll, iv)
+		pipByPkg[s.PipPackage] = append(pipByPkg[s.PipPackage], iv)
+		key := pipKey{pip: s.PipPackage, under: s.UnderPackage}
+		pipByPair[key] = append(pipByPair[key], iv)
+
+		copySession := s
+		copySession.StartMs = clippedStart
+		copySession.EndMs = clippedEnd
+		clippedPip = append(clippedPip, copySession)
+	}
+
+	var totalPipMs int64
+	for _, iv := range mergeIntervals(pipAll) {
+		totalPipMs += iv.end - iv.start
+		distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+			b.PipMs += overlap
+		})
+	}
+
+	for pkg, ivs := range pipByPkg {
+		p := pkg
+		for _, iv := range mergeIntervals(ivs) {
+			distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+				if b.PipApps == nil {
+					b.PipApps = make(map[string]int64)
+				}
+				b.PipApps[p] += overlap
+			})
+		}
+	}
+
+	pipTotalMap := make(map[pipKey]int64, len(pipByPair))
+	for k, ivs := range pipByPair {
+		pipTotalMap[k] = unionDuration(ivs)
+	}
+
+	type mediaKey struct {
+		pkg    string
+		output string
+	}
+	var lockedAll []interval
+	lockedByPkg := make(map[string][]interval)
+	lockedByKey := make(map[mediaKey][]interval)
+	var clippedLocked []model.MediaSession
+
+	for _, s := range mediaSessions {
+		if s.AppLabel != "" {
+			labels[s.PackageName] = s.AppLabel
+		}
+		if s.ScreenState != "locked" {
+			continue
+		}
+		clippedStart, clippedEnd, ok := clip(s.StartMs, s.EndMs, windowStartMs, windowEndMs)
+		if !ok {
+			continue
+		}
+		iv := interval{start: clippedStart, end: clippedEnd}
+		lockedAll = append(lockedAll, iv)
+		lockedByPkg[s.PackageName] = append(lockedByPkg[s.PackageName], iv)
+		key := mediaKey{pkg: s.PackageName, output: s.AudioOutput}
+		lockedByKey[key] = append(lockedByKey[key], iv)
+
+		copySession := s
+		copySession.StartMs = clippedStart
+		copySession.EndMs = clippedEnd
+		clippedLocked = append(clippedLocked, copySession)
+	}
+
+	var totalLockedMediaMs int64
+	for _, iv := range mergeIntervals(lockedAll) {
+		totalLockedMediaMs += iv.end - iv.start
+		distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+			b.LockedMediaMs += overlap
+		})
+	}
+
+	for pkg, ivs := range lockedByPkg {
+		p := pkg
+		for _, iv := range mergeIntervals(ivs) {
+			distribute(buckets, windowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+				if b.LockedApps == nil {
+					b.LockedApps = make(map[string]int64)
+				}
+				b.LockedApps[p] += overlap
+			})
+		}
+	}
+
+	lockedTotalMap := make(map[mediaKey]int64, len(lockedByKey))
+	for k, ivs := range lockedByKey {
+		lockedTotalMap[k] = unionDuration(ivs)
+	}
+
+	appTotals := make([]AppTotal, 0, len(appTotalMap))
+	for pkg, dur := range appTotalMap {
+		appTotals = append(appTotals, AppTotal{
+			PackageName: pkg,
+			AppLabel:    labelOrPkg(labels, pkg),
+			DurationMs:  dur,
+		})
+	}
+	sort.Slice(appTotals, func(i, j int) bool {
+		if appTotals[i].DurationMs != appTotals[j].DurationMs {
+			return appTotals[i].DurationMs > appTotals[j].DurationMs
+		}
+		return appTotals[i].PackageName < appTotals[j].PackageName
+	})
+
+	pipTotals := make([]PipPairTotal, 0, len(pipTotalMap))
+	for k, dur := range pipTotalMap {
+		underLabel := ""
+		if k.under != "" {
+			underLabel = labelOrPkg(labels, k.under)
+		}
+		pipTotals = append(pipTotals, PipPairTotal{
+			PipPackage:    k.pip,
+			PipAppLabel:   labelOrPkg(labels, k.pip),
+			UnderPackage:  k.under,
+			UnderAppLabel: underLabel,
+			DurationMs:    dur,
+		})
+	}
+	sort.Slice(pipTotals, func(i, j int) bool {
+		if pipTotals[i].DurationMs != pipTotals[j].DurationMs {
+			return pipTotals[i].DurationMs > pipTotals[j].DurationMs
+		}
+		if pipTotals[i].PipPackage != pipTotals[j].PipPackage {
+			return pipTotals[i].PipPackage < pipTotals[j].PipPackage
+		}
+		return pipTotals[i].UnderPackage < pipTotals[j].UnderPackage
+	})
+
+	lockedTotals := make([]LockedMediaTotal, 0, len(lockedTotalMap))
+	for k, dur := range lockedTotalMap {
+		lockedTotals = append(lockedTotals, LockedMediaTotal{
+			PackageName: k.pkg,
+			AppLabel:    labelOrPkg(labels, k.pkg),
+			AudioOutput: k.output,
+			DurationMs:  dur,
+		})
+	}
+	sort.Slice(lockedTotals, func(i, j int) bool {
+		if lockedTotals[i].DurationMs != lockedTotals[j].DurationMs {
+			return lockedTotals[i].DurationMs > lockedTotals[j].DurationMs
+		}
+		if lockedTotals[i].PackageName != lockedTotals[j].PackageName {
+			return lockedTotals[i].PackageName < lockedTotals[j].PackageName
+		}
+		return lockedTotals[i].AudioOutput < lockedTotals[j].AudioOutput
+	})
+
+	if clippedPip == nil {
+		clippedPip = []model.PipSession{}
+	}
+	if clippedLocked == nil {
+		clippedLocked = []model.MediaSession{}
+	}
+
+	return TimelineSummary{
+		WindowStartMs:      windowStartMs,
+		WindowEndMs:        windowEndMs,
+		BucketMinutes:      bucketMinutes,
+		TotalScreenOnMs:    totalScreenOnMs,
+		TotalForegroundMs:  totalForegroundMs,
+		TotalPipMs:         totalPipMs,
+		TotalLockedMediaMs: totalLockedMediaMs,
+		Buckets:            buckets,
+		AppTotals:          appTotals,
+		PipTotals:          pipTotals,
+		LockedMediaTotals:  lockedTotals,
+		PipSessions:        clippedPip,
+		LockedSessions:     clippedLocked,
+	}
+}
+
+func emptySummary(windowStartMs, windowEndMs int64, bucketMinutes int) TimelineSummary {
+	return TimelineSummary{
+		WindowStartMs:     windowStartMs,
+		WindowEndMs:       windowEndMs,
+		BucketMinutes:     bucketMinutes,
+		Buckets:           []Bucket{},
+		AppTotals:         []AppTotal{},
+		PipTotals:         []PipPairTotal{},
+		LockedMediaTotals: []LockedMediaTotal{},
+		PipSessions:       []model.PipSession{},
+		LockedSessions:    []model.MediaSession{},
+	}
+}
+
+func mergeIntervals(in []interval) []interval {
+	if len(in) == 0 {
+		return nil
+	}
+	sorted := make([]interval, len(in))
+	copy(sorted, in)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].start != sorted[j].start {
+			return sorted[i].start < sorted[j].start
+		}
+		return sorted[i].end < sorted[j].end
+	})
+	merged := make([]interval, 0, len(sorted))
+	cur := sorted[0]
+	for _, iv := range sorted[1:] {
+		if iv.start <= cur.end {
+			if iv.end > cur.end {
+				cur.end = iv.end
+			}
+			continue
+		}
+		merged = append(merged, cur)
+		cur = iv
+	}
+	merged = append(merged, cur)
+	return merged
+}
+
+func unionDuration(in []interval) int64 {
+	var total int64
+	for _, iv := range mergeIntervals(in) {
+		total += iv.end - iv.start
+	}
+	return total
+}
+
+func clip(start, end, winStart, winEnd int64) (int64, int64, bool) {
+	if end <= winStart || start >= winEnd {
+		return 0, 0, false
+	}
+	if start < winStart {
+		start = winStart
+	}
+	if end > winEnd {
+		end = winEnd
+	}
+	if end <= start {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func distribute(buckets []Bucket, windowStartMs, bucketMs, startMs, endMs int64, add func(*Bucket, int64)) {
+	firstIdx := int((startMs - windowStartMs) / bucketMs)
+	lastIdx := int((endMs - 1 - windowStartMs) / bucketMs)
+	if firstIdx < 0 {
+		firstIdx = 0
+	}
+	if lastIdx >= len(buckets) {
+		lastIdx = len(buckets) - 1
+	}
+	for i := firstIdx; i <= lastIdx; i++ {
+		oStart := startMs
+		if buckets[i].StartMs > oStart {
+			oStart = buckets[i].StartMs
+		}
+		oEnd := endMs
+		if buckets[i].EndMs < oEnd {
+			oEnd = buckets[i].EndMs
+		}
+		if oEnd > oStart {
+			add(&buckets[i], oEnd-oStart)
+		}
+	}
+}
+
+func labelOrPkg(labels map[string]string, pkg string) string {
+	if lbl, ok := labels[pkg]; ok && lbl != "" {
+		return lbl
+	}
+	return pkg
+}
+
+const heartbeatGraceMs = 5 * msPerMinute
+
+// AttachHealth populates per-bucket heartbeat status, disabled permissions, and server check-in counts.
+func AttachHealth(
+	summary *TimelineSummary,
+	heartbeats []model.Heartbeat,
+	checkins []model.ServerCheckin,
+) {
+	if summary == nil || len(summary.Buckets) == 0 {
+		return
+	}
+
+	sortedHBs := make([]model.Heartbeat, len(heartbeats))
+	copy(sortedHBs, heartbeats)
+	sort.Slice(sortedHBs, func(i, j int) bool {
+		return sortedHBs[i].TimestampMs < sortedHBs[j].TimestampMs
+	})
+
+	var totalHBs int
+	for _, hb := range sortedHBs {
+		if hb.TimestampMs >= summary.WindowStartMs && hb.TimestampMs < summary.WindowEndMs {
+			totalHBs++
+		}
+	}
+	var totalCheckins int
+	for _, ck := range checkins {
+		if ck.ReceivedAtMs >= summary.WindowStartMs && ck.ReceivedAtMs < summary.WindowEndMs {
+			totalCheckins++
+		}
+	}
+	summary.TotalHeartbeats = totalHBs
+	summary.TotalServerCheckins = totalCheckins
+
+	bucketMs := int64(summary.BucketMinutes) * msPerMinute
+	if bucketMs <= 0 {
+		bucketMs = 5 * msPerMinute
+	}
+
+	for _, hb := range sortedHBs {
+		if hb.TimestampMs >= summary.WindowStartMs && hb.TimestampMs < summary.WindowEndMs {
+			idx := int((hb.TimestampMs - summary.WindowStartMs) / bucketMs)
+			if idx >= 0 && idx < len(summary.Buckets) {
+				summary.Buckets[idx].HeartbeatCount++
+			}
+		}
+	}
+	for _, ck := range checkins {
+		if ck.ReceivedAtMs >= summary.WindowStartMs && ck.ReceivedAtMs < summary.WindowEndMs {
+			idx := int((ck.ReceivedAtMs - summary.WindowStartMs) / bucketMs)
+			if idx >= 0 && idx < len(summary.Buckets) {
+				summary.Buckets[idx].ServerCheckinCount++
+			}
+		}
+	}
+
+	covered := make([]bool, len(summary.Buckets))
+	disabledSets := make([]map[string]struct{}, len(summary.Buckets))
+
+	for _, hb := range sortedHBs {
+		intervalMin := hb.ReportIntervalMinutes
+		if intervalMin < 15 {
+			intervalMin = 15
+		}
+		covStart := hb.TimestampMs - int64(intervalMin)*msPerMinute
+		covEnd := hb.TimestampMs + heartbeatGraceMs
+		clippedStart, clippedEnd, ok := clip(covStart, covEnd, summary.WindowStartMs, summary.WindowEndMs)
+		if !ok {
+			continue
+		}
+		disabled := disabledPermissions(hb)
+		firstIdx := int((clippedStart - summary.WindowStartMs) / bucketMs)
+		lastIdx := int((clippedEnd - 1 - summary.WindowStartMs) / bucketMs)
+		if firstIdx < 0 {
+			firstIdx = 0
+		}
+		if lastIdx >= len(summary.Buckets) {
+			lastIdx = len(summary.Buckets) - 1
+		}
+		for i := firstIdx; i <= lastIdx; i++ {
+			covered[i] = true
+			if len(disabled) > 0 {
+				if disabledSets[i] == nil {
+					disabledSets[i] = make(map[string]struct{}, len(disabled))
+				}
+				for _, perm := range disabled {
+					disabledSets[i][perm] = struct{}{}
+				}
+			}
+		}
+	}
+
+	var alive, degraded, missing int
+	for i := range summary.Buckets {
+		if !covered[i] {
+			summary.Buckets[i].Status = "missing"
+			missing++
+			continue
+		}
+		if len(disabledSets[i]) > 0 {
+			summary.Buckets[i].Status = "degraded"
+			perms := make([]string, 0, len(disabledSets[i]))
+			for p := range disabledSets[i] {
+				perms = append(perms, p)
+			}
+			sort.Strings(perms)
+			summary.Buckets[i].DisabledPermissions = perms
+			degraded++
+		} else {
+			summary.Buckets[i].Status = "alive"
+			alive++
+		}
+	}
+	summary.AliveBuckets = alive
+	summary.DegradedBuckets = degraded
+	summary.MissingBuckets = missing
+}
+
+func disabledPermissions(hb model.Heartbeat) []string {
+	var out []string
+	if !hb.UsageAccessGranted {
+		out = append(out, "usage")
+	}
+	if !hb.NotificationAccessGranted {
+		out = append(out, "notifications")
+	}
+	if !hb.AccessibilityEnabled {
+		out = append(out, "accessibility")
+	}
+	if !hb.BatteryOptIgnored {
+		out = append(out, "battery_opt")
+	}
+	return out
+}

@@ -1,0 +1,312 @@
+// Package model defines wire payloads, domain intervals, and validation rules.
+package model
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+const (
+	MaxBatchBytes          = 4 * 1024 * 1024
+	MaxSessionsPerReport   = 20000
+	MaxHeartbeatsPerReport = 5000
+	MaxSessionDurationMs   = 24 * 60 * 60 * 1000
+)
+
+var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+
+// ReportBatch carries telemetry intervals and device health from one Android client.
+type ReportBatch struct {
+	BatchID       string         `json:"batch_id"`
+	DeviceID      string         `json:"device_id"`
+	DeviceLabel   string         `json:"device_label"`
+	SentAtMs      int64          `json:"sent_at_ms"`
+	AppSessions   []AppSession   `json:"app_sessions"`
+	PipSessions   []PipSession   `json:"pip_sessions"`
+	MediaSessions []MediaSession `json:"media_sessions"`
+	Heartbeat     *Heartbeat     `json:"heartbeat,omitempty"`
+	Heartbeats    []Heartbeat    `json:"heartbeats,omitempty"`
+}
+
+// AppSession records one foreground app or screen-active interval.
+type AppSession struct {
+	ID          string `json:"id"`
+	PackageName string `json:"package_name"`
+	AppLabel    string `json:"app_label"`
+	StartMs     int64  `json:"start_ms"`
+	EndMs       int64  `json:"end_ms"`
+	Category    string `json:"category"` // "foreground" or "screen_on"
+}
+
+// PipSession records one picture-in-picture overlap interval.
+type PipSession struct {
+	ID            string `json:"id"`
+	PipPackage    string `json:"pip_package"`
+	PipAppLabel   string `json:"pip_app_label"`
+	UnderPackage  string `json:"under_package"`
+	UnderAppLabel string `json:"under_app_label"`
+	StartMs       int64  `json:"start_ms"`
+	EndMs         int64  `json:"end_ms"`
+	Source        string `json:"source"` // "accessibility" or "media_overlap"
+}
+
+// MediaSession records one media playback interval with screen and audio state.
+type MediaSession struct {
+	ID          string `json:"id"`
+	PackageName string `json:"package_name"`
+	AppLabel    string `json:"app_label"`
+	StartMs     int64  `json:"start_ms"`
+	EndMs       int64  `json:"end_ms"`
+	ScreenState string `json:"screen_state"` // "locked" or "screen_on"
+	AudioOutput string `json:"audio_output"` // "earphones_bt", "earphones_wired", "speaker", or "other"
+}
+
+// Heartbeat records local permission status and device metadata.
+type Heartbeat struct {
+	TimestampMs               int64  `json:"timestamp_ms"`
+	UsageAccessGranted        bool   `json:"usage_access_granted"`
+	NotificationAccessGranted bool   `json:"notification_access_granted"`
+	AccessibilityEnabled      bool   `json:"accessibility_enabled"`
+	BatteryOptIgnored         bool   `json:"battery_opt_ignored"`
+	AppVersion                string `json:"app_version"`
+	AndroidSDK                int    `json:"android_sdk"`
+	DeviceModel               string `json:"device_model"`
+	ReportIntervalMinutes     int    `json:"report_interval_minutes,omitempty"`
+	Source                    string `json:"source,omitempty"` // "periodic", "boot", or "sync"
+}
+
+// ServerCheckin records one live HTTP contact observed by the server.
+type ServerCheckin struct {
+	DeviceID     string `json:"device_id"`
+	ReceivedAtMs int64  `json:"received_at_ms"`
+	Endpoint     string `json:"endpoint"` // "report" or "ping"
+	ClientCertCN string `json:"client_cert_cn,omitempty"`
+}
+
+// DeviceSummary describes one monitored device and its latest heartbeat.
+type DeviceSummary struct {
+	DeviceID        string     `json:"device_id"`
+	DeviceLabel     string     `json:"device_label"`
+	ProfileID       string     `json:"profile_id,omitempty"`
+	ClientCertCN    string     `json:"client_cert_cn,omitempty"`
+	LastSeenMs      int64      `json:"last_seen_ms"`
+	Paired          bool       `json:"paired"`
+	PairedAtMs      int64      `json:"paired_at_ms,omitempty"`
+	HardwareBacked  bool       `json:"hardware_backed"`
+	KeyFingerprint  string     `json:"key_fingerprint,omitempty"`
+	LastSeq         uint64     `json:"last_seq,omitempty"`
+	LatestHeartbeat *Heartbeat `json:"latest_heartbeat,omitempty"`
+}
+
+// DeviceKeyRecord holds a paired device's public key and replay-protection counter.
+type DeviceKeyRecord struct {
+	DeviceID        string
+	PublicKeySPKI   []byte
+	KeyFingerprint  string
+	HardwareBacked  bool
+	AttestationJSON string
+	PairedAtMs      int64
+	LastSeq         uint64
+}
+
+// PairRequest carries the client's hardware public key and proof-of-possession signature.
+type PairRequest struct {
+	PairingToken        string   `json:"pairing_token"`
+	DeviceID            string   `json:"device_id"`
+	DeviceLabel         string   `json:"device_label"`
+	PublicKeySPKIB64    string   `json:"public_key_spki_b64"`
+	AttestationChainB64 []string `json:"attestation_chain_b64,omitempty"`
+	HardwareBacked      bool     `json:"hardware_backed"`
+	TimestampMs         int64    `json:"timestamp_ms"`
+	SignatureB64        string   `json:"signature_b64"`
+}
+
+// TamperEvent records one rejected signature, replay, or unauthorized pairing attempt.
+type TamperEvent struct {
+	ID          int64  `json:"id"`
+	DeviceID    string `json:"device_id"`
+	TimestampMs int64  `json:"timestamp_ms"`
+	EventType   string `json:"event_type"`
+	Details     string `json:"details"`
+}
+
+// Profile groups one or more monitored devices under a single person.
+type Profile struct {
+	ProfileID   string          `json:"profile_id"`
+	DisplayName string          `json:"display_name"`
+	CreatedAtMs int64           `json:"created_at_ms"`
+	Devices     []DeviceSummary `json:"devices"`
+}
+
+// ValidDeviceID reports whether id matches the allowed device identifier format.
+func ValidDeviceID(id string) bool {
+	return validDeviceIDRe.MatchString(id)
+}
+
+// ValidProfileID reports whether id matches the allowed profile identifier format.
+func ValidProfileID(id string) bool {
+	return validDeviceIDRe.MatchString(id)
+}
+
+// ValidateProfileName verifies that a profile display name is non-empty and within length limits.
+func ValidateProfileName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || len(trimmed) > 128 {
+		return errors.New("display_name must contain 1 to 128 characters")
+	}
+	return nil
+}
+
+// NormalizeClientCertCN extracts the Common Name from a bare CN or subject DN.
+func NormalizeClientCertCN(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") {
+		for _, part := range strings.Split(s[1:], "/") {
+			if cn, ok := extractCNToken(part); ok {
+				return cn
+			}
+		}
+		return ""
+	}
+	if strings.Contains(s, "=") {
+		for _, rdn := range splitUnescaped(s, ',') {
+			for _, attr := range splitUnescaped(rdn, '+') {
+				if cn, ok := extractCNToken(attr); ok {
+					return cn
+				}
+			}
+		}
+		return ""
+	}
+	return s
+}
+
+func extractCNToken(part string) (string, bool) {
+	part = strings.TrimSpace(part)
+	if len(part) >= 3 && strings.EqualFold(part[:3], "CN=") {
+		return strings.TrimSpace(part[3:]), true
+	}
+	return "", false
+}
+
+func splitUnescaped(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == sep {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+// Validate verifies batch identifiers, counts, and time ranges.
+func (b *ReportBatch) Validate() error {
+	if strings.TrimSpace(b.BatchID) == "" || len(b.BatchID) > 128 {
+		return errors.New("batch_id must contain 1 to 128 characters")
+	}
+	if !ValidDeviceID(b.DeviceID) {
+		return errors.New("device_id must match [a-zA-Z0-9._-]{1,64}")
+	}
+	if len(b.DeviceLabel) > 128 {
+		return errors.New("device_label must not exceed 128 characters")
+	}
+	if b.SentAtMs <= 0 {
+		return errors.New("sent_at_ms must be positive")
+	}
+	total := len(b.AppSessions) + len(b.PipSessions) + len(b.MediaSessions)
+	if total > MaxSessionsPerReport {
+		return fmt.Errorf("report contains %d sessions, which exceeds limit %d", total, MaxSessionsPerReport)
+	}
+	for i, s := range b.AppSessions {
+		if err := validateInterval(s.ID, s.StartMs, s.EndMs); err != nil {
+			return fmt.Errorf("app_sessions[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(s.PackageName) == "" {
+			return fmt.Errorf("app_sessions[%d]: package_name must not be empty", i)
+		}
+		if s.Category != "foreground" && s.Category != "screen_on" {
+			return fmt.Errorf("app_sessions[%d]: category must be foreground or screen_on", i)
+		}
+	}
+	for i, s := range b.PipSessions {
+		if err := validateInterval(s.ID, s.StartMs, s.EndMs); err != nil {
+			return fmt.Errorf("pip_sessions[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(s.PipPackage) == "" {
+			return fmt.Errorf("pip_sessions[%d]: pip_package must not be empty", i)
+		}
+		if s.Source != "accessibility" && s.Source != "media_overlap" {
+			return fmt.Errorf("pip_sessions[%d]: source must be accessibility or media_overlap", i)
+		}
+	}
+	for i, s := range b.MediaSessions {
+		if err := validateInterval(s.ID, s.StartMs, s.EndMs); err != nil {
+			return fmt.Errorf("media_sessions[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(s.PackageName) == "" {
+			return fmt.Errorf("media_sessions[%d]: package_name must not be empty", i)
+		}
+		if s.ScreenState != "locked" && s.ScreenState != "screen_on" {
+			return fmt.Errorf("media_sessions[%d]: screen_state must be locked or screen_on", i)
+		}
+		switch s.AudioOutput {
+		case "earphones_bt", "earphones_wired", "speaker", "other":
+		default:
+			return fmt.Errorf("media_sessions[%d]: audio_output is not valid", i)
+		}
+	}
+	if b.Heartbeat != nil {
+		if err := validateHeartbeat(*b.Heartbeat); err != nil {
+			return fmt.Errorf("heartbeat: %w", err)
+		}
+	}
+	if len(b.Heartbeats) > MaxHeartbeatsPerReport {
+		return fmt.Errorf("report contains %d heartbeats, which exceeds limit %d", len(b.Heartbeats), MaxHeartbeatsPerReport)
+	}
+	for i, hb := range b.Heartbeats {
+		if err := validateHeartbeat(hb); err != nil {
+			return fmt.Errorf("heartbeats[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func validateHeartbeat(hb Heartbeat) error {
+	if hb.TimestampMs <= 0 {
+		return errors.New("timestamp_ms must be positive")
+	}
+	if hb.ReportIntervalMinutes != 0 && (hb.ReportIntervalMinutes < 15 || hb.ReportIntervalMinutes > 1440) {
+		return errors.New("report_interval_minutes must be between 15 and 1440")
+	}
+	return nil
+}
+
+func validateInterval(id string, startMs, endMs int64) error {
+	if strings.TrimSpace(id) == "" || len(id) > 128 {
+		return errors.New("id must contain 1 to 128 characters")
+	}
+	if startMs <= 0 || endMs <= startMs {
+		return errors.New("end_ms must exceed start_ms and both must be positive")
+	}
+	if endMs-startMs > MaxSessionDurationMs {
+		return errors.New("session duration must not exceed 24 hours")
+	}
+	return nil
+}

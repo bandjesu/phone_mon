@@ -1,0 +1,515 @@
+package com.phonemon.app.sync
+
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import com.phonemon.app.PhoneMonApp
+import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.ReportBatchPayload
+import com.phonemon.app.core.UsageEventParser
+import com.phonemon.app.security.ClientCertStore
+import com.phonemon.app.security.DeviceKeyStore
+import com.phonemon.app.security.MtlsSslContextBuilder
+import com.phonemon.app.security.RequestSigner
+import com.phonemon.app.service.MediaMonitorService
+import com.phonemon.app.service.PermissionHelper
+import com.phonemon.app.service.PipAccessibilityService
+import com.phonemon.app.storage.AppConfig
+import com.phonemon.app.storage.ConfigValidator
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+object SyncScheduler {
+    private const val WORK_NAME = "phonemon_periodic_sync"
+
+    fun ensureScheduled(context: Context) {
+        val config = AppConfig(context)
+        val intervalMinutes = config.reportIntervalMinutes.toLong()
+        // Run without a network constraint so local heartbeats and usage events record offline.
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+            .build()
+
+        val req = PeriodicWorkRequestBuilder<UsageSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            req
+        )
+    }
+}
+
+class UsageSyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : Worker(appContext, params) {
+
+    override fun doWork(): Result {
+        val outcome = SyncRunner.runPeriodicTick(applicationContext)
+        return if (outcome.kind == SyncOutcomeKind.TRANSIENT_FAILURE) {
+            Result.retry()
+        } else {
+            Result.success()
+        }
+    }
+}
+
+object SyncRunner {
+    data class Outcome(
+        val success: Boolean,
+        val message: String,
+        val kind: SyncOutcomeKind = if (success) SyncOutcomeKind.SUCCESS else SyncOutcomeKind.TRANSIENT_FAILURE
+    )
+
+    private val syncInProgress = AtomicBoolean(false)
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val INITIAL_LOOKBACK_MS = 24L * 60L * 60L * 1000L
+    private const val APP_BATCH_LIMIT = 500
+    private const val PIP_BATCH_LIMIT = 250
+    private const val MEDIA_BATCH_LIMIT = 250
+    private const val HEARTBEAT_BATCH_LIMIT = 500
+    private const val MAX_PAGES_PER_RUN = 20
+
+    fun recordLocalHeartbeat(
+        context: Context,
+        source: String = "periodic",
+        nowMs: Long = System.currentTimeMillis()
+    ): HeartbeatRecord {
+        val config = AppConfig(context)
+        val appVersion = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
+        } catch (_: PackageManager.NameNotFoundException) {
+            // Fall back to the default version when PackageManager cannot resolve this package.
+            "1.0.0"
+        }
+        val hb = HeartbeatRecord(
+            timestampMs = nowMs,
+            usageAccessGranted = PermissionHelper.isUsageAccessGranted(context),
+            notificationAccessGranted = PermissionHelper.isNotificationAccessGranted(context),
+            accessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(context),
+            batteryOptIgnored = PermissionHelper.isBatteryOptimizationIgnored(context),
+            appVersion = appVersion,
+            androidSdk = Build.VERSION.SDK_INT,
+            deviceModel = Build.MODEL,
+            reportIntervalMinutes = config.reportIntervalMinutes,
+            source = source
+        )
+        (context.applicationContext as PhoneMonApp).database.insertHeartbeat(hb)
+        return hb
+    }
+
+    fun canUploadNow(context: Context, wifiOnly: Boolean): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return false
+        }
+        if (wifiOnly && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+            return false
+        }
+        return true
+    }
+
+    fun runPeriodicTick(context: Context): Outcome {
+        val config = AppConfig(context)
+        val nowMs = System.currentTimeMillis()
+        try {
+            collectUsageEvents(context, nowMs)
+            PipAccessibilityService.checkpointActive()
+            MediaMonitorService.checkpointActive()
+            recordLocalHeartbeat(context, source = "periodic", nowMs = nowMs)
+        } catch (e: Exception) {
+            val msg = SyncProtocol.truncateStatus("Local collection error: ${e.javaClass.simpleName}: ${e.message}")
+            config.lastSyncStatus = msg
+            return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+        }
+
+        if (!canUploadNow(context, config.wifiOnly)) {
+            val msg = "Queued local heartbeat; waiting for allowed network."
+            config.lastSyncStatus = msg
+            return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
+        }
+        return syncOnce(context, recordHeartbeat = false)
+    }
+
+    fun collectUsageEvents(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        if (!PermissionHelper.isUsageAccessGranted(context)) return
+        val config = AppConfig(context)
+        val previousQueryMs = config.lastUsageQueryMs
+
+        // Reset cursor and carry-over state when the system clock moves backward.
+        val startMs = if (previousQueryMs > nowMs) {
+            config.lastUsageQueryMs = 0L
+            config.usageCarryOverState = null
+            nowMs - INITIAL_LOOKBACK_MS
+        } else if (previousQueryMs > 0L) {
+            previousQueryMs.coerceAtLeast(nowMs - SEVEN_DAYS_MS)
+        } else {
+            nowMs - INITIAL_LOOKBACK_MS
+        }
+        if (nowMs <= startMs) return
+
+        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val events = usm.queryEvents(startMs, nowMs) ?: return
+        val rawList = mutableListOf<UsageEventParser.RawUsageEvent>()
+        val ev = UsageEvents.Event()
+        while (events.hasNextEvent()) {
+            events.getNextEvent(ev)
+            rawList.add(
+                UsageEventParser.RawUsageEvent(
+                    timestampMs = ev.timeStamp,
+                    packageName = ev.packageName ?: "",
+                    eventType = ev.eventType,
+                    className = ev.className ?: ""
+                )
+            )
+        }
+
+        val parsed = UsageEventParser.parseIncremental(
+            events = rawList,
+            windowEndMs = nowMs,
+            previousStateJson = config.usageCarryOverState
+        ) { pkg ->
+            PermissionHelper.resolveAppLabel(context, pkg)
+        }
+        val db = (context.applicationContext as PhoneMonApp).database
+        db.insertAppSessions(parsed.sessions)
+        config.usageCarryOverState = parsed.nextStateJson
+        config.lastUsageQueryMs = nowMs
+    }
+
+    fun pairDevice(context: Context, rawPairingToken: String): Outcome {
+        val token = rawPairingToken.trim()
+        if (token.isEmpty()) {
+            return Outcome(false, "Enter a one-time pairing token from the dashboard.", SyncOutcomeKind.PERMANENT_FAILURE)
+        }
+        val config = AppConfig(context)
+        val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
+        if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
+            return Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+        }
+        val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
+
+        val deviceIdValidation = ConfigValidator.validateDeviceId(config.deviceId)
+        if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
+            return Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+        }
+        val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
+
+        var client: OkHttpClient? = null
+        return try {
+            val nowMs = System.currentTimeMillis()
+            val tokenHash = RequestSigner.hashToken(token)
+            val keyStore = DeviceKeyStore()
+            val keyMaterial = keyStore.generatePairingKey(tokenHash.toByteArray(Charsets.UTF_8))
+            val spkiHash = RequestSigner.sha256Hex(keyMaterial.publicKeySpkiDer)
+            val canonical = RequestSigner.canonicalPairPayload(deviceId, tokenHash, nowMs, spkiHash)
+            val signature = keyStore.sign(canonical)
+
+            val attestArr = JSONArray()
+            for (certDer in keyMaterial.attestationChainDer) {
+                attestArr.put(RequestSigner.encodeBase64(certDer))
+            }
+            val payload = JSONObject()
+                .put("pairing_token", token)
+                .put("device_id", deviceId)
+                .put("device_label", config.deviceLabel)
+                .put("public_key_spki_b64", RequestSigner.encodeBase64(keyMaterial.publicKeySpkiDer))
+                .put("attestation_chain_b64", attestArr)
+                .put("hardware_backed", keyMaterial.hardwareBacked)
+                .put("timestamp_ms", nowMs)
+                .put("signature_b64", RequestSigner.encodeBase64(signature))
+                .toString()
+
+            client = buildHttpClient(context)
+            val req = Request.Builder()
+                .url("$baseUrl/pair")
+                .post(payload.toRequestBody(JSON_MEDIA))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(body)
+                    if (obj.optString("status") == "paired") {
+                        config.isPaired = true
+                        config.pairedKeyFingerprint = keyMaterial.fingerprintHex
+                        config.pairedHardwareBacked = keyMaterial.hardwareBacked
+                        config.resetSequenceNumber()
+                        val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
+                        Outcome(
+                            true,
+                            "Paired ($hwLabel, fp=${keyMaterial.fingerprintHex}).",
+                            SyncOutcomeKind.SUCCESS
+                        )
+                    } else {
+                        Outcome(false, "Unexpected pairing response: ${SyncProtocol.truncateStatus(body)}", SyncOutcomeKind.TRANSIENT_FAILURE)
+                    }
+                } else {
+                    Outcome(
+                        false,
+                        SyncProtocol.truncateStatus("Pairing failed (HTTP ${resp.code}): $body"),
+                        SyncProtocol.classifyHttpStatus(resp.code)
+                    )
+                }
+            }
+        } catch (e: GeneralSecurityException) {
+            Outcome(false, SyncProtocol.truncateStatus("Keystore/TLS error: ${e.message ?: e.javaClass.simpleName}"), SyncOutcomeKind.PERMANENT_FAILURE)
+        } catch (e: IOException) {
+            Outcome(false, SyncProtocol.truncateStatus("Pairing connection failed: ${e.javaClass.simpleName}: ${e.message}"), SyncOutcomeKind.TRANSIENT_FAILURE)
+        } catch (e: Exception) {
+            Outcome(false, SyncProtocol.truncateStatus("Pairing failed: ${e.javaClass.simpleName}: ${e.message}"), SyncOutcomeKind.PERMANENT_FAILURE)
+        } finally {
+            closeHttpClient(client)
+        }
+    }
+
+    fun ping(context: Context): Outcome {
+        val config = AppConfig(context)
+        val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
+        if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
+            return Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+        }
+        val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
+
+        var client: OkHttpClient? = null
+        return try {
+            client = buildHttpClient(context)
+            val deviceId = config.deviceId
+            val validDevice = ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid
+            val pingUrl = if (validDevice) "$baseUrl/ping?device_id=$deviceId" else "$baseUrl/ping"
+            val reqBuilder = Request.Builder().url(pingUrl).get()
+            if (validDevice && config.isPaired) {
+                attachSignedHeaders(reqBuilder, "GET", pingUrl, deviceId, ByteArray(0), config)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                val snippet = SyncProtocol.truncateStatus(body)
+                val msg = if (snippet.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $snippet"
+                if (resp.isSuccessful) {
+                    Outcome(true, msg, SyncOutcomeKind.SUCCESS)
+                } else {
+                    Outcome(false, msg, SyncProtocol.classifyHttpStatus(resp.code))
+                }
+            }
+        } catch (e: GeneralSecurityException) {
+            Outcome(
+                false,
+                SyncProtocol.truncateStatus("TLS error: ${e.message ?: e.javaClass.simpleName}"),
+                SyncOutcomeKind.PERMANENT_FAILURE
+            )
+        } catch (e: IllegalArgumentException) {
+            Outcome(
+                false,
+                SyncProtocol.truncateStatus("Configuration error: ${e.message ?: e.javaClass.simpleName}"),
+                SyncOutcomeKind.PERMANENT_FAILURE
+            )
+        } catch (e: IOException) {
+            Outcome(
+                false,
+                SyncProtocol.truncateStatus("Connection failed: ${e.javaClass.simpleName}: ${e.message}"),
+                SyncOutcomeKind.TRANSIENT_FAILURE
+            )
+        } finally {
+            closeHttpClient(client)
+        }
+    }
+
+    fun syncOnce(context: Context, recordHeartbeat: Boolean = true): Outcome {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return Outcome(false, "Sync is already running.", SyncOutcomeKind.TRANSIENT_FAILURE)
+        }
+
+        var client: OkHttpClient? = null
+        val config = AppConfig(context)
+        return try {
+            val nowMs = System.currentTimeMillis()
+            if (recordHeartbeat) {
+                collectUsageEvents(context, nowMs)
+                PipAccessibilityService.checkpointActive()
+                MediaMonitorService.checkpointActive()
+                recordLocalHeartbeat(context, source = "sync", nowMs = nowMs)
+            }
+
+            val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
+            if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
+                config.lastSyncStatus = SyncProtocol.truncateStatus(urlValidation.reason)
+                return Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+            }
+            val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
+
+            val deviceIdValidation = ConfigValidator.validateDeviceId(config.deviceId)
+            if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
+                config.lastSyncStatus = SyncProtocol.truncateStatus(deviceIdValidation.reason)
+                return Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+            }
+            val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
+
+            val db = (context.applicationContext as PhoneMonApp).database
+            client = buildHttpClient(context)
+            var totalApps = 0
+            var totalPips = 0
+            var totalMedia = 0
+            var totalHeartbeats = 0
+
+            for (page in 0 until MAX_PAGES_PER_RUN) {
+                val pendingApps = db.getPendingAppSessions(APP_BATCH_LIMIT)
+                val pendingPips = db.getPendingPipSessions(PIP_BATCH_LIMIT)
+                val pendingMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT)
+                val pendingHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT)
+
+                if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
+                    pendingMedia.isEmpty() && pendingHeartbeats.isEmpty()
+                ) {
+                    break
+                }
+
+                val batch = ReportBatchPayload(
+                    batchId = UUID.randomUUID().toString(),
+                    deviceId = deviceId,
+                    deviceLabel = config.deviceLabel,
+                    sentAtMs = nowMs,
+                    appSessions = pendingApps,
+                    pipSessions = pendingPips,
+                    mediaSessions = pendingMedia,
+                    heartbeat = pendingHeartbeats.lastOrNull(),
+                    heartbeats = pendingHeartbeats
+                )
+
+                val jsonBytes = batch.toJsonString().toByteArray(Charsets.UTF_8)
+                val reportUrl = "$baseUrl/report"
+                val reqBuilder = Request.Builder()
+                    .url(reportUrl)
+                    .post(jsonBytes.toRequestBody(JSON_MEDIA))
+                if (config.isPaired) {
+                    attachSignedHeaders(reqBuilder, "POST", reportUrl, deviceId, jsonBytes, config)
+                }
+
+                val eval = client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                    SyncProtocol.evaluateReportResponse(resp.code, body)
+                }
+
+                if (eval.kind != SyncOutcomeKind.SUCCESS) {
+                    config.lastSyncStatus = SyncProtocol.truncateStatus(eval.message)
+                    return Outcome(false, eval.message, eval.kind)
+                }
+
+                db.markSyncedAndPrune(
+                    appIds = pendingApps.map { it.id },
+                    pipIds = pendingPips.map { it.id },
+                    mediaIds = pendingMedia.map { it.id },
+                    heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
+                    retainAfterMs = nowMs - SEVEN_DAYS_MS
+                )
+
+                totalApps += pendingApps.size
+                totalPips += pendingPips.size
+                totalMedia += pendingMedia.size
+                totalHeartbeats += pendingHeartbeats.size
+
+                if (pendingApps.size < APP_BATCH_LIMIT &&
+                    pendingPips.size < PIP_BATCH_LIMIT &&
+                    pendingMedia.size < MEDIA_BATCH_LIMIT &&
+                    pendingHeartbeats.size < HEARTBEAT_BATCH_LIMIT
+                ) {
+                    break
+                }
+            }
+
+            config.lastSyncMs = nowMs
+            val msg = SyncProtocol.truncateStatus(
+                "Synced $totalApps app, $totalPips PiP, $totalMedia media, and $totalHeartbeats heartbeats."
+            )
+            config.lastSyncStatus = msg
+            Outcome(true, msg, SyncOutcomeKind.SUCCESS)
+        } catch (e: GeneralSecurityException) {
+            val msg = SyncProtocol.truncateStatus("TLS error: ${e.message ?: e.javaClass.simpleName}")
+            config.lastSyncStatus = msg
+            Outcome(false, msg, SyncOutcomeKind.PERMANENT_FAILURE)
+        } catch (e: IllegalArgumentException) {
+            val msg = SyncProtocol.truncateStatus("Configuration error: ${e.message ?: e.javaClass.simpleName}")
+            config.lastSyncStatus = msg
+            Outcome(false, msg, SyncOutcomeKind.PERMANENT_FAILURE)
+        } catch (e: IOException) {
+            val msg = SyncProtocol.truncateStatus("Upload failed: ${e.javaClass.simpleName}: ${e.message}")
+            config.lastSyncStatus = msg
+            Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+        } catch (e: Exception) {
+            val msg = SyncProtocol.truncateStatus("Sync failed: ${e.javaClass.simpleName}: ${e.message}")
+            config.lastSyncStatus = msg
+            Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+        } finally {
+            closeHttpClient(client)
+            syncInProgress.set(false)
+        }
+    }
+
+    private fun attachSignedHeaders(
+        builder: Request.Builder,
+        method: String,
+        fullUrl: String,
+        deviceId: String,
+        bodyBytes: ByteArray,
+        config: AppConfig
+    ) {
+        val path = fullUrl.toHttpUrlOrNull()?.encodedPath ?: "/"
+        val tsMs = System.currentTimeMillis()
+        val seq = config.nextSequenceNumber()
+        val bodyHash = RequestSigner.sha256Hex(bodyBytes)
+        val canonical = RequestSigner.canonicalRequestPayload(method, path, deviceId, tsMs, seq, bodyHash)
+        val sig = DeviceKeyStore().sign(canonical)
+        builder
+            .header(RequestSigner.HEADER_DEVICE_ID, deviceId)
+            .header(RequestSigner.HEADER_TIMESTAMP, tsMs.toString())
+            .header(RequestSigner.HEADER_SEQ, seq.toString())
+            .header(RequestSigner.HEADER_SIGNATURE, RequestSigner.encodeBase64(sig))
+    }
+
+    private fun buildHttpClient(context: Context): OkHttpClient {
+        val store = ClientCertStore(context)
+        val password = store.loadClientCertPassword()
+        return try {
+            MtlsSslContextBuilder.buildClient(
+                clientP12Bytes = store.loadClientCertBytes(),
+                clientP12Password = password,
+                customCaPemBytes = store.loadCustomCaBytes()
+            )
+        } finally {
+            password.fill('\u0000')
+        }
+    }
+
+    private fun closeHttpClient(client: OkHttpClient?) {
+        if (client == null) return
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+}
