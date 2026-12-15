@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.service.notification.NotificationListenerService
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.core.MediaSessionRecord
@@ -167,11 +168,17 @@ class MediaMonitorService : NotificationListenerService() {
                 app.database.insertMediaSessions(completed)
             }.get()
         } catch (_: RejectedExecutionException) {
-            // The service is stopping. Method cleanup flushes active sessions before shutdown.
+            // Write directly because the tracker already advanced its start timestamp before shutdown.
+            try {
+                app.database.insertMediaSessions(completed)
+            } catch (e: Exception) {
+                Log.e(TAG, "Cannot write checkpointed media sessions during shutdown.", e)
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-        } catch (_: ExecutionException) {
-            // Database insertion failed. Keep remaining queued rows for the next sync.
+        } catch (e: ExecutionException) {
+            // Log database write failures because the tracker already advanced its state.
+            Log.e(TAG, "Cannot write checkpointed media sessions.", e)
         }
     }
 
@@ -180,7 +187,12 @@ class MediaMonitorService : NotificationListenerService() {
         val app = application as PhoneMonApp
         try {
             dbExecutor.execute {
-                app.database.insertMediaSessions(records)
+                try {
+                    app.database.insertMediaSessions(records)
+                } catch (e: Exception) {
+                    // Log database write failures so background errors remain visible.
+                    Log.e(TAG, "Cannot write media sessions.", e)
+                }
             }
         } catch (_: RejectedExecutionException) {
             // The executor already stopped during service shutdown.
@@ -213,6 +225,8 @@ class MediaMonitorService : NotificationListenerService() {
     }
 
     companion object {
+        private const val TAG = "MediaMonitorService"
+
         @Volatile
         private var activeInstance: MediaMonitorService? = null
 

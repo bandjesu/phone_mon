@@ -17,8 +17,10 @@ object UsageEventParser {
     const val EVENT_KEYGUARD_SHOWN = 17
     const val EVENT_ACTIVITY_STOPPED = 23
     const val EVENT_DEVICE_SHUTDOWN = 26
+    const val EVENT_DEVICE_STARTUP = 27
 
     const val SCREEN_PACKAGE = "_screen_"
+    const val MAX_SPAN_MS = 7L * 24L * 60L * 60L * 1000L
     private const val MIN_DURATION_MS = 1_000L
     private const val MAX_SESSION_MS = 23 * 60 * 60 * 1000L
 
@@ -94,8 +96,14 @@ object UsageEventParser {
 
         for (ev in sorted) {
             when (ev.eventType) {
+                EVENT_DEVICE_STARTUP -> {
+                    // Discard open carry-over state without emitting across an unknown power-off gap.
+                    activeApps.clear()
+                    screenStartMs = null
+                }
                 EVENT_SCREEN_INTERACTIVE -> {
-                    if (screenStartMs == null) {
+                    val currentScreen = screenStartMs
+                    if (currentScreen == null || ev.timestampMs < currentScreen) {
                         screenStartMs = ev.timestampMs
                     }
                 }
@@ -105,11 +113,18 @@ object UsageEventParser {
                 }
                 EVENT_KEYGUARD_SHOWN -> {
                     closeAllApps(ev.timestampMs)
+                    val currentScreen = screenStartMs
+                    if (currentScreen != null && ev.timestampMs < currentScreen) {
+                        screenStartMs = ev.timestampMs
+                    }
                 }
                 EVENT_ACTIVITY_RESUMED -> {
                     if (ev.packageName.isNotBlank()) {
                         val state = activeApps.getOrPut(ev.packageName) {
                             ActiveAppState(startMs = ev.timestampMs)
+                        }
+                        if (ev.timestampMs < state.startMs) {
+                            state.startMs = ev.timestampMs
                         }
                         if (ev.className.isNotBlank()) {
                             state.activeClasses.add(ev.className)
@@ -117,7 +132,8 @@ object UsageEventParser {
                             state.unnamedCount += 1
                         }
                         // Infer that the screen is active when an activity resumes without a prior screen event.
-                        if (screenStartMs == null) {
+                        val currentScreen = screenStartMs
+                        if (currentScreen == null || ev.timestampMs < currentScreen) {
                             screenStartMs = ev.timestampMs
                         }
                     }
@@ -138,6 +154,8 @@ object UsageEventParser {
                             }
                             if (state.activeClasses.isEmpty() && state.unnamedCount <= 0) {
                                 closeApp(ev.packageName, ev.timestampMs)
+                            } else if (ev.timestampMs < state.startMs) {
+                                state.startMs = ev.timestampMs
                             }
                         }
                     }
@@ -147,15 +165,21 @@ object UsageEventParser {
 
         if (windowEndMs > 0) {
             for ((pkg, state) in activeApps) {
-                if (windowEndMs - state.startMs >= MIN_DURATION_MS) {
+                if (windowEndMs < state.startMs) {
+                    state.startMs = windowEndMs
+                } else if (windowEndMs - state.startMs >= MIN_DURATION_MS) {
                     emitSession(result, pkg, labelResolver(pkg), state.startMs, windowEndMs, "foreground")
                     state.startMs = windowEndMs
                 }
             }
             val currentScreenStart = screenStartMs
-            if (currentScreenStart != null && windowEndMs - currentScreenStart >= MIN_DURATION_MS) {
-                emitSession(result, SCREEN_PACKAGE, "Screen", currentScreenStart, windowEndMs, "screen_on")
-                screenStartMs = windowEndMs
+            if (currentScreenStart != null) {
+                if (windowEndMs < currentScreenStart) {
+                    screenStartMs = windowEndMs
+                } else if (windowEndMs - currentScreenStart >= MIN_DURATION_MS) {
+                    emitSession(result, SCREEN_PACKAGE, "Screen", currentScreenStart, windowEndMs, "screen_on")
+                    screenStartMs = windowEndMs
+                }
             }
         }
 
@@ -169,12 +193,13 @@ object UsageEventParser {
         return when (eventType) {
             EVENT_ACTIVITY_PAUSED -> 0
             EVENT_ACTIVITY_STOPPED -> 1
-            EVENT_SCREEN_INTERACTIVE -> 2
-            EVENT_ACTIVITY_RESUMED -> 3
-            EVENT_KEYGUARD_SHOWN -> 4
-            EVENT_SCREEN_NON_INTERACTIVE -> 5
-            EVENT_DEVICE_SHUTDOWN -> 6
-            else -> 7
+            EVENT_DEVICE_STARTUP -> 2
+            EVENT_SCREEN_INTERACTIVE -> 3
+            EVENT_ACTIVITY_RESUMED -> 4
+            EVENT_KEYGUARD_SHOWN -> 5
+            EVENT_SCREEN_NON_INTERACTIVE -> 6
+            EVENT_DEVICE_SHUTDOWN -> 7
+            else -> 8
         }
     }
 
@@ -262,7 +287,9 @@ object UsageEventParser {
         endMs: Long,
         category: String
     ) {
-        if (endMs - startMs < MIN_DURATION_MS) return
+        if (endMs <= startMs) return
+        val durationMs = endMs - startMs
+        if (durationMs < MIN_DURATION_MS || durationMs > MAX_SPAN_MS) return
         var chunkStart = startMs
         while (chunkStart < endMs) {
             val chunkEnd = minOf(chunkStart + MAX_SESSION_MS, endMs)

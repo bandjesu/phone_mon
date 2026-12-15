@@ -1,7 +1,9 @@
 package com.phonemon.app.storage
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -22,13 +24,13 @@ class AppConfig(context: Context) {
                 val rechecked = prefs.getString(KEY_DEVICE_ID, null)
                 if (!rechecked.isNullOrBlank()) return rechecked
                 val generated = "android-" + UUID.randomUUID().toString().take(8)
-                prefs.edit().putString(KEY_DEVICE_ID, generated).commit()
+                commitOrThrow(prefs.edit().putString(KEY_DEVICE_ID, generated))
                 return generated
             }
         }
         set(value) {
             synchronized(deviceIdLock) {
-                prefs.edit().putString(KEY_DEVICE_ID, value.trim()).commit()
+                commitOrThrow(prefs.edit().putString(KEY_DEVICE_ID, value.trim()))
             }
         }
 
@@ -85,22 +87,43 @@ class AppConfig(context: Context) {
         get() = prefs.getBoolean(KEY_PAIRED_HW, false)
         set(value) = prefs.edit().putBoolean(KEY_PAIRED_HW, value).apply()
 
+    var activeKeyAlias: String
+        get() {
+            val alias = prefs.getString(KEY_ACTIVE_KEY_ALIAS, null)
+            return if (alias.isNullOrBlank()) DEFAULT_KEY_ALIAS else alias
+        }
+        set(value) {
+            val trimmed = value.trim()
+            require(trimmed.isNotEmpty()) { "Active key alias cannot be blank." }
+            synchronized(keyAliasLock) {
+                commitOrThrow(prefs.edit().putString(KEY_ACTIVE_KEY_ALIAS, trimmed))
+            }
+        }
+
     fun nextSequenceNumber(): Long {
         synchronized(seqLock) {
             val next = prefs.getLong(KEY_LAST_SEQ, 0L) + 1L
-            prefs.edit().putLong(KEY_LAST_SEQ, next).commit()
+            commitOrThrow(prefs.edit().putLong(KEY_LAST_SEQ, next))
             return next
         }
     }
 
     fun resetSequenceNumber() {
         synchronized(seqLock) {
-            prefs.edit().putLong(KEY_LAST_SEQ, 0L).commit()
+            commitOrThrow(prefs.edit().putLong(KEY_LAST_SEQ, 0L))
+        }
+    }
+
+    private fun commitOrThrow(editor: SharedPreferences.Editor) {
+        if (!editor.commit()) {
+            throw IOException("Failed to save configuration.")
         }
     }
 
     companion object {
+        const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
         private val deviceIdLock = Any()
+        private val keyAliasLock = Any()
         private val seqLock = Any()
         private const val PREFS_NAME = "phonemon_config"
         private const val KEY_INGEST_URL = "ingest_base_url"
@@ -116,5 +139,6 @@ class AppConfig(context: Context) {
         private const val KEY_PAIRED_FP = "paired_key_fingerprint"
         private const val KEY_PAIRED_HW = "paired_hardware_backed"
         private const val KEY_LAST_SEQ = "last_seq"
+        private const val KEY_ACTIVE_KEY_ALIAS = "active_key_alias"
     }
 }

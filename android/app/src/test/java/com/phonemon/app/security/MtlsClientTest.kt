@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -188,6 +189,41 @@ class MtlsClientTest {
         } finally {
             shutdownClient(client)
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun configuresDefaultTimeoutsAndDisablesRedirects() {
+        var defaultClient: OkHttpClient? = null
+        var customClient: OkHttpClient? = null
+        try {
+            defaultClient = MtlsSslContextBuilder.buildClient(
+                clientP12Bytes = null,
+                clientP12Password = null,
+                customCaPemBytes = null
+            )
+            assertEquals(15_000, defaultClient.connectTimeoutMillis)
+            assertEquals(30_000, defaultClient.readTimeoutMillis)
+            assertEquals(30_000, defaultClient.writeTimeoutMillis)
+            assertEquals(60_000, defaultClient.callTimeoutMillis)
+            assertFalse(defaultClient.followRedirects)
+            assertFalse(defaultClient.followSslRedirects)
+
+            customClient = MtlsSslContextBuilder.buildClient(
+                clientP12Bytes = null,
+                clientP12Password = null,
+                customCaPemBytes = null,
+                connectTimeoutSec = 5,
+                readTimeoutSec = 10,
+                callTimeoutSec = 25
+            )
+            assertEquals(5_000, customClient.connectTimeoutMillis)
+            assertEquals(10_000, customClient.readTimeoutMillis)
+            assertEquals(10_000, customClient.writeTimeoutMillis)
+            assertEquals(25_000, customClient.callTimeoutMillis)
+        } finally {
+            shutdownClient(defaultClient)
+            shutdownClient(customClient)
         }
     }
 

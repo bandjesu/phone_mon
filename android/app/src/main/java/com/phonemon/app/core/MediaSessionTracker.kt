@@ -56,6 +56,10 @@ class MediaSessionTracker(
         val completed = mutableListOf<MediaSessionRecord>()
         for (pkg in active.keys.toList()) {
             val prev = active[pkg] ?: continue
+            if (nowMs < prev.startMs) {
+                active[pkg] = prev.copy(startMs = nowMs)
+                continue
+            }
             if (nowMs - prev.startMs < MIN_DURATION_MS) continue
             completed.addAll(buildRecords(prev, nowMs))
             active[pkg] = prev.copy(startMs = nowMs)
@@ -89,7 +93,9 @@ class MediaSessionTracker(
     }
 
     private fun buildRecords(session: ActivePlay, endMs: Long): List<MediaSessionRecord> {
-        if (endMs - session.startMs < MIN_DURATION_MS) return emptyList()
+        if (endMs <= session.startMs) return emptyList()
+        val durationMs = endMs - session.startMs
+        if (durationMs < MIN_DURATION_MS || durationMs > MAX_SPAN_MS) return emptyList()
         val label = labelResolver(session.packageName)
         val out = mutableListOf<MediaSessionRecord>()
         var chunkStart = session.startMs
@@ -118,6 +124,7 @@ class MediaSessionTracker(
     private fun currentScreenState(): String = if (screenLocked) "locked" else "screen_on"
 
     companion object {
+        const val MAX_SPAN_MS = UsageEventParser.MAX_SPAN_MS
         private const val MIN_DURATION_MS = 1_000L
         private const val MAX_SESSION_MS = 23 * 60 * 60 * 1000L
 

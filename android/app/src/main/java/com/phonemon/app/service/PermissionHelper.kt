@@ -1,6 +1,7 @@
 package com.phonemon.app.service
 
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -31,12 +32,17 @@ object PermissionHelper {
     }
 
     fun isNotificationAccessGranted(context: Context): Boolean {
+        val component = ComponentName(context, MediaMonitorService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager?
+            return nm?.isNotificationListenerAccessGranted(component) == true
+        }
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             "enabled_notification_listeners"
         ) ?: return false
-        val target = ComponentName(context, MediaMonitorService::class.java).flattenToString()
-        val shortTarget = ComponentName(context, MediaMonitorService::class.java).flattenToShortString()
+        val target = component.flattenToString()
+        val shortTarget = component.flattenToShortString()
         return enabled.split(":").any { it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true) }
     }
 

@@ -2,7 +2,9 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -586,5 +588,310 @@ func TestQueuedHeartbeatsAndLiveCheckinsOnTimeline(t *testing.T) {
 	if tl.Buckets[0].Status != "alive" || tl.Buckets[5].Status != "missing" || tl.Buckets[10].Status != "degraded" {
 		t.Fatalf("unexpected bucket statuses: b0=%s b5=%s b10=%s",
 			tl.Buckets[0].Status, tl.Buckets[5].Status, tl.Buckets[10].Status)
+	}
+}
+
+func TestCSRFProtectionAndContentType(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+		Now:   func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	cases := []struct {
+		name        string
+		method      string
+		path        string
+		body        string
+		contentType string
+		sfs         string
+		origin      string
+		wantCode    int
+	}{
+		{
+			name:        "cross-site Sec-Fetch-Site rejected on POST",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			sfs:         "cross-site",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:     "cross-site Sec-Fetch-Site rejected on DELETE",
+			method:   http.MethodDelete,
+			path:     "/api/v1/profiles?profile_id=alex",
+			sfs:      "cross-site",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:        "same-site Sec-Fetch-Site rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			sfs:         "same-site",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "mismatched Origin rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "https://evil.example",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "null Origin rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "null",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "text/plain Content-Type rejected with 415",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "text/plain",
+			sfs:         "same-origin",
+			origin:      "http://example.com",
+			wantCode:    http.StatusUnsupportedMediaType,
+		},
+		{
+			name:     "missing Content-Type rejected with 415",
+			method:   http.MethodPost,
+			path:     "/api/v1/profiles",
+			body:     `{"profile_id":"alex","display_name":"Alex"}`,
+			sfs:      "same-origin",
+			origin:   "http://example.com",
+			wantCode: http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "valid same-origin application/json succeeds",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json; charset=utf-8",
+			sfs:         "same-origin",
+			origin:      "http://example.com",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name:        "Sec-Fetch-Site none with case-insensitive Origin succeeds",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"sam","display_name":"Sam"}`,
+			contentType: "application/json",
+			sfs:         "none",
+			origin:      "http://EXAMPLE.COM",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name:     "GET ignores Sec-Fetch-Site",
+			method:   http.MethodGet,
+			path:     "/api/v1/profiles",
+			sfs:      "cross-site",
+			wantCode: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.sfs != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.sfs)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("expected %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestCrossDevicePingReturnsForbidden(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(1700001000000) },
+	})
+
+	// Register kid-pixel under kid-phone-1.
+	raw, err := json.Marshal(model.ReportBatch{
+		BatchID:  "b-owner",
+		DeviceID: "kid-pixel",
+		SentAtMs: 1700000300000,
+	})
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	repReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+	repReq.Header.Set("Content-Type", "application/json")
+	repReq.Header.Set("X-Client-Cert-CN", "kid-phone-1")
+	repRec := httptest.NewRecorder()
+	h.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 registering owner, got %d: %s", repRec.Code, repRec.Body.String())
+	}
+
+	// Owner ping succeeds.
+	okReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pixel", nil)
+	okReq.Header.Set("X-Client-Cert-CN", "kid-phone-1")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner ping, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// Cross-device ping with a different cert CN returns 403.
+	spoofReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pixel", nil)
+	spoofReq.Header.Set("X-Client-Cert-CN", "other-phone")
+	spoofRec := httptest.NewRecorder()
+	h.ServeHTTP(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-device ping, got %d: %s", spoofRec.Code, spoofRec.Body.String())
+	}
+	if !strings.Contains(spoofRec.Body.String(), "client certificate does not own device_id") {
+		t.Fatalf("unexpected error body: %s", spoofRec.Body.String())
+	}
+}
+
+func TestControlAndPairingErrorPaths(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: false,
+		Now:               func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	// 405 Method Not Allowed on control and pairing endpoints.
+	methodCases := []struct {
+		method    string
+		path      string
+		wantAllow string
+	}{
+		{http.MethodGet, "/ingest/v1/pair", http.MethodPost},
+		{http.MethodGet, "/api/v1/pairing/start", http.MethodPost},
+		{http.MethodPost, "/api/v1/devices/pairing", http.MethodDelete},
+		{http.MethodPost, "/api/v1/tamper", http.MethodGet},
+		{http.MethodPut, "/api/v1/profiles", "GET, POST, DELETE"},
+		{http.MethodGet, "/api/v1/devices/profile", http.MethodPost},
+	}
+	for _, tc := range methodCases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: expected 405, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+			t.Fatalf("%s %s: expected Allow=%q, got %q", tc.method, tc.path, tc.wantAllow, got)
+		}
+	}
+
+	// 400 Bad Request on invalid inputs.
+	badCases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"profiles invalid JSON", http.MethodPost, "/api/v1/profiles", `{bad`},
+		{"profiles trailing JSON", http.MethodPost, "/api/v1/profiles", `{"profile_id":"a","display_name":"A"}{}`},
+		{"profiles invalid id", http.MethodPost, "/api/v1/profiles", `{"profile_id":"bad/id","display_name":"A"}`},
+		{"profiles empty name", http.MethodPost, "/api/v1/profiles", `{"profile_id":"ok","display_name":""}`},
+		{"profiles delete invalid id", http.MethodDelete, "/api/v1/profiles?profile_id=bad/id", ""},
+		{"assign invalid device", http.MethodPost, "/api/v1/devices/profile", `{"device_id":"bad/id","profile_id":"ok"}`},
+		{"assign invalid profile", http.MethodPost, "/api/v1/devices/profile", `{"device_id":"ok","profile_id":"bad/id"}`},
+		{"pairing start invalid device", http.MethodPost, "/api/v1/pairing/start", `{"device_id":"bad/id"}`},
+		{"pairing revoke invalid device", http.MethodDelete, "/api/v1/devices/pairing?device_id=bad/id", ""},
+		{"ingest pair invalid device", http.MethodPost, "/ingest/v1/pair", `{"device_id":"bad/id","pairing_token":"tok"}`},
+		{"ingest pair missing token", http.MethodPost, "/ingest/v1/pair", `{"device_id":"ok-dev"}`},
+		{"ingest pair bad spki base64", http.MethodPost, "/ingest/v1/pair", `{"device_id":"ok-dev","pairing_token":"tok","timestamp_ms":1700000000000,"public_key_spki_b64":"!!!"}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 413 Payload Too Large on control and pairing JSON endpoints.
+	oversizedControl := `{"profile_id":"a","display_name":"` + strings.Repeat("x", 16*1024+128) + `"}`
+	ctrlReq := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(oversizedControl))
+	ctrlReq.Header.Set("Content-Type", "application/json")
+	ctrlRec := httptest.NewRecorder()
+	h.ServeHTTP(ctrlRec, ctrlReq)
+	if ctrlRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized profile body, got %d: %s", ctrlRec.Code, ctrlRec.Body.String())
+	}
+
+	oversizedPair := `{"device_id":"a","pairing_token":"` + strings.Repeat("x", 64*1024+128) + `"}`
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", strings.NewReader(oversizedPair))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized pair body, got %d: %s", pairRec.Code, pairRec.Body.String())
+	}
+}
+
+type healthErrStore struct {
+	storage.Store
+}
+
+func (s healthErrStore) QueryHealth(_ context.Context, _ string, _, _ int64) ([]model.Heartbeat, []model.ServerCheckin, error) {
+	return nil, nil, errors.New("health db unavailable")
+}
+
+func (s healthErrStore) QueryProfileHealth(_ context.Context, _ string, _, _ int64) ([]model.Heartbeat, []model.ServerCheckin, error) {
+	return nil, nil, errors.New("profile health db unavailable")
+}
+
+func TestTimelineHealthQueryErrorMessage(t *testing.T) {
+	baseStore := openTestStore(t)
+	if err := baseStore.UpsertProfile(context.Background(), "alex", "Alex", 1700000000000); err != nil {
+		t.Fatalf("upsert profile: %v", err)
+	}
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: healthErrStore{Store: baseStore},
+	})
+
+	for _, query := range []string{
+		"device_id=kid-1&start_ms=1700000000000&end_ms=1700000600000",
+		"profile_id=alex&start_ms=1700000000000&end_ms=1700000600000",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?"+query, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s: expected 500, got %d: %s", query, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "server failed to query health data") {
+			t.Fatalf("%s: expected health query error message, got %s", query, rec.Body.String())
+		}
 	}
 }

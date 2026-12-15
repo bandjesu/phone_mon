@@ -234,4 +234,187 @@ class UsageEventParserTest {
         assertEquals(fg[0].endMs, fg[1].startMs)
         assertNotEquals(fg[0].id, fg[1].id)
     }
+
+    @Test
+    fun deviceShutdownClosesActiveAppsAndScreen() {
+        val events = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+            UsageEventParser.RawUsageEvent(base + 5_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+            UsageEventParser.RawUsageEvent(base + 65_000L, "android", UsageEventParser.EVENT_DEVICE_SHUTDOWN)
+        )
+
+        val w1 = UsageEventParser.parseIncremental(events, base + 120_000L, previousStateJson = null)
+        val app = w1.sessions.first { it.packageName == "com.whatsapp" }
+        assertEquals(base + 5_000L, app.startMs)
+        assertEquals(base + 65_000L, app.endMs)
+
+        val screen = w1.sessions.first { it.category == "screen_on" }
+        assertEquals(base, screen.startMs)
+        assertEquals(base + 65_000L, screen.endMs)
+
+        // Next empty window emits nothing because shutdown cleared active state.
+        val w2 = UsageEventParser.parseIncremental(emptyList(), base + 240_000L, w1.nextStateJson)
+        assertTrue(w2.sessions.isEmpty())
+    }
+
+    @Test
+    fun deviceStartupClearsCarryOverWithoutEmittingPowerOffGap() {
+        val w1 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 1_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main")
+            ),
+            windowEndMs = base + 60_000L,
+            previousStateJson = null
+        )
+
+        // Simulate an abrupt power-off followed by boot two hours later.
+        val bootMs = base + 2 * hourMs
+        val w2 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(bootMs, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(bootMs, "android", UsageEventParser.EVENT_DEVICE_STARTUP),
+                UsageEventParser.RawUsageEvent(bootMs + 10_000L, "com.spotify.music", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+                UsageEventParser.RawUsageEvent(bootMs + 40_000L, "com.spotify.music", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main")
+            ),
+            windowEndMs = bootMs + 60_000L,
+            previousStateJson = w1.nextStateJson
+        )
+
+        assertTrue(w2.sessions.none { it.packageName == "com.whatsapp" })
+        val spotify = w2.sessions.first { it.packageName == "com.spotify.music" }
+        assertEquals(bootMs + 10_000L, spotify.startMs)
+        assertEquals(bootMs + 40_000L, spotify.endMs)
+
+        // Screen session starts at bootMs, not at the pre-reboot window end.
+        val screen = w2.sessions.first { it.category == "screen_on" }
+        assertEquals(bootMs, screen.startMs)
+        assertEquals(bootMs + 60_000L, screen.endMs)
+    }
+
+    @Test
+    fun discardsForwardWallClockJumpExceedingMaxSpan() {
+        val jumpEnd = base + UsageEventParser.MAX_SPAN_MS + 60_000L
+        val events = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+            UsageEventParser.RawUsageEvent(base, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+            UsageEventParser.RawUsageEvent(jumpEnd, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main")
+        )
+
+        val closed = UsageEventParser.parse(events, jumpEnd + 1_000L)
+        assertTrue(closed.none { it.packageName == "com.whatsapp" })
+        assertTrue(closed.none { it.category == "screen_on" })
+
+        // Verify incremental window-end jump discards bogus span and advances carry-over.
+        val w1 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main")
+            ),
+            windowEndMs = base + 5_000L,
+            previousStateJson = null
+        )
+        val w2 = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = jumpEnd,
+            previousStateJson = w1.nextStateJson
+        )
+        assertTrue(w2.sessions.isEmpty())
+
+        val w3 = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = jumpEnd + 30_000L,
+            previousStateJson = w2.nextStateJson
+        )
+        val fg = w3.sessions.first { it.packageName == "com.whatsapp" }
+        assertEquals(jumpEnd, fg.startMs)
+        assertEquals(jumpEnd + 30_000L, fg.endMs)
+    }
+
+    @Test
+    fun resetsCarryOverStartOnBackwardWallClockJump() {
+        val w1 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 1_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main")
+            ),
+            windowEndMs = base + 60_000L,
+            previousStateJson = null
+        )
+
+        // Wall clock jumps backward by one hour.
+        val earlierWindowEnd = base - hourMs
+        val w2 = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = earlierWindowEnd,
+            previousStateJson = w1.nextStateJson
+        )
+        assertTrue(w2.sessions.isEmpty())
+
+        // Next window advances from the reset timestamp and emits normally.
+        val w3 = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = earlierWindowEnd + 30_000L,
+            previousStateJson = w2.nextStateJson
+        )
+        val app = w3.sessions.first { it.packageName == "com.whatsapp" }
+        assertEquals(earlierWindowEnd, app.startMs)
+        assertEquals(earlierWindowEnd + 30_000L, app.endMs)
+
+        val screen = w3.sessions.first { it.category == "screen_on" }
+        assertEquals(earlierWindowEnd, screen.startMs)
+        assertEquals(earlierWindowEnd + 30_000L, screen.endMs)
+    }
+
+    @Test
+    fun resetsActiveStartWhenEventTimestampIsEarlierThanStart() {
+        val w1 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Home")
+            ),
+            windowEndMs = base + 60_000L,
+            previousStateJson = null
+        )
+
+        val earlier = base - 120_000L
+        val w2 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(earlier, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Chat"),
+                UsageEventParser.RawUsageEvent(earlier + 20_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Home"),
+                UsageEventParser.RawUsageEvent(earlier + 45_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Chat")
+            ),
+            windowEndMs = earlier + 60_000L,
+            previousStateJson = w1.nextStateJson
+        )
+
+        val app = w2.sessions.first { it.packageName == "com.whatsapp" }
+        assertEquals(earlier, app.startMs)
+        assertEquals(earlier + 45_000L, app.endMs)
+    }
+
+    @Test
+    fun handlesMixedNamedAndUnnamedActivityPauses() {
+        val events = listOf(
+            // Unnamed resume closed by a named pause when no named classes exist.
+            UsageEventParser.RawUsageEvent(base, "com.app.one", UsageEventParser.EVENT_ACTIVITY_RESUMED, ""),
+            UsageEventParser.RawUsageEvent(base + 10_000L, "com.app.one", UsageEventParser.EVENT_ACTIVITY_PAUSED, "MainActivity"),
+            // Named resume closed by an unnamed pause when unnamedCount is zero.
+            UsageEventParser.RawUsageEvent(base + 20_000L, "com.app.two", UsageEventParser.EVENT_ACTIVITY_RESUMED, "MainActivity"),
+            UsageEventParser.RawUsageEvent(base + 35_000L, "com.app.two", UsageEventParser.EVENT_ACTIVITY_PAUSED, ""),
+            // Two unnamed resumes require two unnamed pauses to close.
+            UsageEventParser.RawUsageEvent(base + 40_000L, "com.app.three", UsageEventParser.EVENT_ACTIVITY_RESUMED, ""),
+            UsageEventParser.RawUsageEvent(base + 45_000L, "com.app.three", UsageEventParser.EVENT_ACTIVITY_RESUMED, ""),
+            UsageEventParser.RawUsageEvent(base + 50_000L, "com.app.three", UsageEventParser.EVENT_ACTIVITY_PAUSED, ""),
+            UsageEventParser.RawUsageEvent(base + 60_000L, "com.app.three", UsageEventParser.EVENT_ACTIVITY_PAUSED, "")
+        )
+
+        val sessions = UsageEventParser.parse(events, base + 70_000L)
+        val one = sessions.first { it.packageName == "com.app.one" }
+        assertEquals(10_000L, one.endMs - one.startMs)
+
+        val two = sessions.first { it.packageName == "com.app.two" }
+        assertEquals(15_000L, two.endMs - two.startMs)
+
+        val three = sessions.first { it.packageName == "com.app.three" }
+        assertEquals(20_000L, three.endMs - three.startMs)
+    }
 }

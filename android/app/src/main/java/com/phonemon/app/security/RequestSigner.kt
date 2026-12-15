@@ -7,7 +7,7 @@ import java.security.Signature
 import java.util.Base64
 
 /**
- * Builds canonical signing payloads and performs ECDSA-SHA256 signing and verification.
+ * Builds canonical signing payloads, signs them with ECDSA-SHA256, and verifies signatures.
  */
 object RequestSigner {
     const val HEADER_DEVICE_ID = "X-PhoneMon-Device-Id"

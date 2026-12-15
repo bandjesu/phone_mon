@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"flag"
 	"io"
 	"net"
 	"os"
@@ -15,6 +17,21 @@ func mapGetenv(env map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		v, ok := env[key]
 		return v, ok
+	}
+}
+
+func TestUsageErrorErrorAndUnwrap(t *testing.T) {
+	inner := errors.New("bad flag value")
+	uErr := usageError{err: inner}
+
+	if got := uErr.Error(); got != inner.Error() {
+		t.Fatalf("expected Error() %q, got %q", inner.Error(), got)
+	}
+	if !errors.Is(uErr, inner) {
+		t.Fatalf("expected usageError to unwrap to inner error")
+	}
+	if got := uErr.Unwrap(); got != inner {
+		t.Fatalf("expected Unwrap() to return inner error, got %v", got)
 	}
 }
 
@@ -38,6 +55,9 @@ func TestParseConfigDefaultsFailClosed(t *testing.T) {
 	if !cfg.requireCertHeader {
 		t.Fatalf("expected require-cert-header to default to true")
 	}
+	if !cfg.requireDeviceSig {
+		t.Fatalf("expected require-device-sig to default to true")
+	}
 }
 
 func TestParseConfigEnvAndFlagPrecedence(t *testing.T) {
@@ -47,40 +67,75 @@ func TestParseConfigEnvAndFlagPrecedence(t *testing.T) {
 		"PHONEMON_INGEST_PREFIX":       "/env/v1",
 		"PHONEMON_CERT_HEADER":         "X-Env-Cert",
 		"PHONEMON_REQUIRE_CERT_HEADER": "false",
+		"PHONEMON_REQUIRE_DEVICE_SIG":  "false",
 	}
 
 	cfg, err := parseConfig(nil, mapGetenv(env), io.Discard)
 	if err != nil {
 		t.Fatalf("parseConfig with env returned error: %v", err)
 	}
-	if cfg.listenAddr != "127.0.0.1:9090" || cfg.dbPath != "/tmp/env.db" || cfg.ingestPrefix != "/env/v1" || cfg.certHeader != "X-Env-Cert" || cfg.requireCertHeader {
+	if cfg.listenAddr != "127.0.0.1:9090" ||
+		cfg.dbPath != "/tmp/env.db" ||
+		cfg.ingestPrefix != "/env/v1" ||
+		cfg.certHeader != "X-Env-Cert" ||
+		cfg.requireCertHeader ||
+		cfg.requireDeviceSig {
 		t.Fatalf("unexpected env config: %+v", cfg)
 	}
 
 	cfg, err = parseConfig([]string{
 		"-listen", "127.0.0.1:9191",
 		"-require-cert-header=true",
+		"-require-device-sig=true",
 	}, mapGetenv(env), io.Discard)
 	if err != nil {
 		t.Fatalf("parseConfig with flag override returned error: %v", err)
 	}
-	if cfg.listenAddr != "127.0.0.1:9191" || !cfg.requireCertHeader {
+	if cfg.listenAddr != "127.0.0.1:9191" || !cfg.requireCertHeader || !cfg.requireDeviceSig {
 		t.Fatalf("expected flags to override env, got %+v", cfg)
 	}
 }
 
 func TestParseConfigRejectsInvalidBoolEnv(t *testing.T) {
-	for _, bad := range []string{"", "yes", "no", "notabool", "2"} {
-		_, err := parseConfig(nil, mapGetenv(map[string]string{
-			"PHONEMON_REQUIRE_CERT_HEADER": bad,
-		}), io.Discard)
-		if err == nil {
-			t.Fatalf("expected error for PHONEMON_REQUIRE_CERT_HEADER=%q", bad)
+	for _, key := range []string{"PHONEMON_REQUIRE_CERT_HEADER", "PHONEMON_REQUIRE_DEVICE_SIG"} {
+		for _, bad := range []string{"", "yes", "no", "notabool", "2"} {
+			_, err := parseConfig(nil, mapGetenv(map[string]string{
+				key: bad,
+			}), io.Discard)
+			if err == nil {
+				t.Fatalf("expected error for %s=%q", key, bad)
+			}
+			var uErr usageError
+			if !errors.As(err, &uErr) {
+				t.Fatalf("expected usageError for %s=%q, got %T: %v", key, bad, err, err)
+			}
 		}
-		var uErr usageError
-		if !errors.As(err, &uErr) {
-			t.Fatalf("expected usageError for %q, got %T: %v", bad, err, err)
-		}
+	}
+}
+
+func TestParseConfigRejectsInvalidFlagValue(t *testing.T) {
+	_, err := parseConfig([]string{"-require-device-sig=notabool"}, mapGetenv(nil), io.Discard)
+	if err == nil {
+		t.Fatalf("expected error for invalid -require-device-sig flag")
+	}
+	var uErr usageError
+	if !errors.As(err, &uErr) {
+		t.Fatalf("expected usageError, got %T: %v", err, err)
+	}
+}
+
+func TestParseConfigHelpFlag(t *testing.T) {
+	var out bytes.Buffer
+	_, err := parseConfig([]string{"-help"}, mapGetenv(nil), &out)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp, got %v", err)
+	}
+	var uErr usageError
+	if errors.As(err, &uErr) {
+		t.Fatalf("expected -help not to wrap flag.ErrHelp in usageError")
+	}
+	if out.Len() == 0 {
+		t.Fatalf("expected usage text to be written for -help")
 	}
 }
 
@@ -132,6 +187,75 @@ func TestRunGracefulStartupAndShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("server did not stop after SIGINT")
+	}
+}
+
+func TestRunSecondSignalForcesShutdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "force.db")
+	sigCh := make(chan os.Signal, 2)
+	readyCh := make(chan string, 1)
+	doneCh := make(chan error, 1)
+
+	go func() {
+		doneCh <- runWithReady([]string{
+			"-listen", "127.0.0.1:0",
+			"-db", dbPath,
+		}, mapGetenv(nil), sigCh, readyCh)
+	}()
+
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case err := <-doneCh:
+		t.Fatalf("runWithReady exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("server did not become ready")
+	}
+
+	// Hold an active connection with an incomplete HTTP request so Shutdown blocks
+	// until the second signal triggers srv.Close.
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial server %s: %v", addr, err)
+	}
+	defer func() {
+		// Server forced close may have closed the peer already.
+		_ = conn.Close()
+	}()
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\n")); err != nil {
+		t.Fatalf("write partial request: %v", err)
+	}
+
+	sigCh <- syscall.SIGINT
+
+	// Wait until Shutdown closes the listener before sending the second signal.
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(2 * time.Second)
+	for {
+		probe, dialErr := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if dialErr != nil {
+			break
+		}
+		if cerr := probe.Close(); cerr != nil {
+			t.Fatalf("close probe connection: %v", cerr)
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatalf("listener stayed open after first signal")
+		}
+	}
+
+	sigCh <- syscall.SIGTERM
+
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("runWithReady returned error on forced shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("server did not stop immediately after second signal")
 	}
 }
 

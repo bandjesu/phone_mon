@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -79,6 +80,13 @@ type SQLiteStore struct {
 
 // OpenSQLite opens or creates a SQLite database and initializes its schema.
 func OpenSQLite(dsn string) (*SQLiteStore, error) {
+	filePath, hasFile := dbFilePath(dsn)
+	if hasFile {
+		if err := ensureDBFile(filePath); err != nil {
+			return nil, err
+		}
+	}
+
 	db, err := sql.Open("sqlite", sqliteDSN(dsn))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -92,15 +100,38 @@ func OpenSQLite(dsn string) (*SQLiteStore, error) {
 		}
 		return nil, err
 	}
-	if path, ok := dbFilePath(dsn); ok {
-		if err := os.Chmod(path, 0o600); err != nil {
+	if hasFile {
+		if err := chmodSQLiteFiles(filePath); err != nil {
 			if closeErr := db.Close(); closeErr != nil {
-				return nil, errors.Join(fmt.Errorf("chmod sqlite file: %w", err), fmt.Errorf("close sqlite: %w", closeErr))
+				return nil, errors.Join(err, fmt.Errorf("close sqlite: %w", closeErr))
 			}
-			return nil, fmt.Errorf("chmod sqlite file: %w", err)
+			return nil, err
 		}
 	}
 	return &SQLiteStore{db: db}, nil
+}
+
+func ensureDBFile(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("create sqlite file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close sqlite file: %w", err)
+	}
+	return nil
+}
+
+func chmodSQLiteFiles(path string) error {
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod sqlite file: %w", err)
+	}
+	for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+		if err := os.Chmod(sidecar, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chmod sqlite sidecar %s: %w", sidecar, err)
+		}
+	}
+	return nil
 }
 
 func sqliteDSN(raw string) string {
@@ -621,9 +652,13 @@ func insertMediaSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessi
 }
 
 // ListDevices returns all known devices sorted by most recent report time.
-func (s *SQLiteStore) ListDevices(ctx context.Context) (devices []model.DeviceSummary, retErr error) {
+func (s *SQLiteStore) ListDevices(ctx context.Context) ([]model.DeviceSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.listDevicesLocked(ctx)
+}
+
+func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.DeviceSummary, retErr error) {
 
 	rows, err := s.db.QueryContext(
 		ctx,
@@ -866,13 +901,13 @@ func (s *SQLiteStore) Close() error {
 
 // ListProfiles returns all profiles with their assigned devices sorted by display name.
 func (s *SQLiteStore) ListProfiles(ctx context.Context) (profiles []model.Profile, retErr error) {
-	devices, err := s.ListDevices(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	devices, err := s.listDevicesLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	rows, err := s.db.QueryContext(
 		ctx,
@@ -1173,7 +1208,9 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 	return media, nil
 }
 
-// RecordServerCheckin stores a live server contact for deviceID (or resolves deviceID by clientCertCN).
+// RecordServerCheckin records a server contact for a known device.
+// It resolves an empty deviceID by clientCertCN and ignores unknown devices.
+// It returns ErrDeviceOwnerMismatch when clientCertCN conflicts with the recorded device owner.
 func (s *SQLiteStore) RecordServerCheckin(
 	ctx context.Context,
 	deviceID, endpoint, clientCertCN string,
@@ -1183,7 +1220,23 @@ func (s *SQLiteStore) RecordServerCheckin(
 	defer s.mu.Unlock()
 
 	targetID := deviceID
-	if targetID == "" && clientCertCN != "" {
+	if targetID != "" {
+		var existingCN string
+		err := s.db.QueryRowContext(
+			ctx,
+			`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
+			targetID,
+		).Scan(&existingCN)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("query device owner: %w", err)
+		}
+		if clientCertCN != "" && existingCN != "" && existingCN != clientCertCN {
+			return ErrDeviceOwnerMismatch
+		}
+	} else if clientCertCN != "" {
 		err := s.db.QueryRowContext(
 			ctx,
 			`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
@@ -1213,6 +1266,18 @@ func (s *SQLiteStore) RecordServerCheckin(
 
 const healthLookaroundMs = 24 * 60 * 60 * 1000
 
+func clampHealthWindow(startMs, endMs int64) (int64, int64) {
+	hbStart := int64(0)
+	if startMs >= healthLookaroundMs {
+		hbStart = startMs - healthLookaroundMs
+	}
+	hbEnd := int64(math.MaxInt64)
+	if endMs <= math.MaxInt64-healthLookaroundMs {
+		hbEnd = endMs + healthLookaroundMs
+	}
+	return hbStart, hbEnd
+}
+
 // QueryHealth loads device heartbeats (with boundary lookaround) and live server contacts for [startMs, endMs).
 func (s *SQLiteStore) QueryHealth(
 	ctx context.Context,
@@ -1222,7 +1287,8 @@ func (s *SQLiteStore) QueryHealth(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	hbs, err := s.queryHeartbeatsLocked(ctx, deviceID, startMs-healthLookaroundMs, endMs+healthLookaroundMs)
+	hbStart, hbEnd := clampHealthWindow(startMs, endMs)
+	hbs, err := s.queryHeartbeatsLocked(ctx, deviceID, hbStart, hbEnd)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1242,7 +1308,8 @@ func (s *SQLiteStore) QueryProfileHealth(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	hbs, err := s.queryProfileHeartbeatsLocked(ctx, profileID, startMs-healthLookaroundMs, endMs+healthLookaroundMs)
+	hbStart, hbEnd := clampHealthWindow(startMs, endMs)
+	hbs, err := s.queryProfileHeartbeatsLocked(ctx, profileID, hbStart, hbEnd)
 	if err != nil {
 		return nil, nil, err
 	}

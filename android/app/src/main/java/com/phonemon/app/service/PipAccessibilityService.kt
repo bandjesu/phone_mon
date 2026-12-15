@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.phonemon.app.PhoneMonApp
@@ -137,11 +138,19 @@ class PipAccessibilityService : AccessibilityService() {
                 }
             }.get()
         } catch (_: RejectedExecutionException) {
-            // The service is stopping. Method onDestroy flushes active sessions before shutdown.
+            // Write directly because the tracker already advanced its start timestamp before shutdown.
+            try {
+                for (record in completed) {
+                    app.database.insertPipSession(record)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Cannot write checkpointed PiP sessions during shutdown.", e)
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-        } catch (_: ExecutionException) {
-            // Database insertion failed. Keep remaining queued rows for the next sync.
+        } catch (e: ExecutionException) {
+            // Log database write failures because the tracker already advanced its state.
+            Log.e(TAG, "Cannot write checkpointed PiP sessions.", e)
         }
     }
 
@@ -150,8 +159,13 @@ class PipAccessibilityService : AccessibilityService() {
         val app = application as PhoneMonApp
         try {
             dbExecutor.execute {
-                for (record in records) {
-                    app.database.insertPipSession(record)
+                try {
+                    for (record in records) {
+                        app.database.insertPipSession(record)
+                    }
+                } catch (e: Exception) {
+                    // Log database write failures so background errors remain visible.
+                    Log.e(TAG, "Cannot write PiP sessions.", e)
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -168,6 +182,8 @@ class PipAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "PipAccessibilityService"
+
         @Volatile
         private var activeInstance: PipAccessibilityService? = null
 

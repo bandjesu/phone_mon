@@ -104,4 +104,83 @@ class MediaSessionTrackerTest {
             assertEquals(expected, MediaSessionTracker.normalizeAudioOutput(input))
         }
     }
+
+    @Test
+    fun tracksConcurrentMultiAppPlayback() {
+        val tracker = MediaSessionTracker()
+        assertTrue(
+            tracker.onActivePlayingPackagesChanged(setOf("com.spotify.music", "com.podcast.app"), t0).isEmpty()
+        )
+
+        // Stop Spotify while the podcast app continues.
+        val onStopOne = tracker.onActivePlayingPackagesChanged(setOf("com.podcast.app"), t0 + 30_000L)
+        assertEquals(1, onStopOne.size)
+        assertEquals("com.spotify.music", onStopOne[0].packageName)
+        assertEquals(30_000L, onStopOne[0].endMs - onStopOne[0].startMs)
+
+        // Add a second app and split both on screen lock.
+        assertTrue(
+            tracker.onActivePlayingPackagesChanged(setOf("com.podcast.app", "com.youtube.music"), t0 + 40_000L)
+                .isEmpty()
+        )
+        val onLock = tracker.onScreenStateChanged(isLocked = true, nowMs = t0 + 70_000L)
+        assertEquals(2, onLock.size)
+        val byPkg = onLock.associateBy { it.packageName }
+        assertEquals(70_000L, byPkg["com.podcast.app"]!!.endMs - byPkg["com.podcast.app"]!!.startMs)
+        assertEquals(30_000L, byPkg["com.youtube.music"]!!.endMs - byPkg["com.youtube.music"]!!.startMs)
+    }
+
+    @Test
+    fun ignoresBlankPackageNames() {
+        val tracker = MediaSessionTracker()
+        assertTrue(tracker.onActivePlayingPackagesChanged(setOf("", "   ", "com.spotify.music"), t0).isEmpty())
+
+        val stopped = tracker.stopAll(t0 + 20_000L)
+        assertEquals(1, stopped.size)
+        assertEquals("com.spotify.music", stopped[0].packageName)
+    }
+
+    @Test
+    fun ignoresNoOpStateTransitions() {
+        val tracker = MediaSessionTracker()
+        tracker.onActivePlayingPackagesChanged(setOf("com.spotify.music"), t0)
+
+        assertTrue(tracker.onScreenStateChanged(isLocked = false, nowMs = t0 + 10_000L).isEmpty())
+        assertTrue(tracker.onAudioOutputChanged("speaker", nowMs = t0 + 15_000L).isEmpty())
+        assertTrue(tracker.onActivePlayingPackagesChanged(setOf("com.spotify.music"), t0 + 20_000L).isEmpty())
+
+        val stopped = tracker.stopAll(t0 + 30_000L)
+        assertEquals(1, stopped.size)
+        assertEquals(t0, stopped[0].startMs)
+        assertEquals(t0 + 30_000L, stopped[0].endMs)
+    }
+
+    @Test
+    fun discardsForwardWallClockJumpExceedingMaxSpan() {
+        val tracker = MediaSessionTracker()
+        tracker.onActivePlayingPackagesChanged(setOf("com.podcast.app"), t0)
+        val jumpedMs = t0 + MediaSessionTracker.MAX_SPAN_MS + 60_000L
+
+        assertTrue(tracker.flushOpenSessions(jumpedMs).isEmpty())
+
+        // Subsequent flush emits normally from the advanced timestamp.
+        val next = tracker.stopAll(jumpedMs + 45_000L)
+        assertEquals(1, next.size)
+        assertEquals(jumpedMs, next[0].startMs)
+        assertEquals(jumpedMs + 45_000L, next[0].endMs)
+    }
+
+    @Test
+    fun flushOpenSessionsResetsStartOnBackwardWallClockJump() {
+        val tracker = MediaSessionTracker()
+        tracker.onActivePlayingPackagesChanged(setOf("com.spotify.music"), t0)
+
+        val earlierMs = t0 - hourMs
+        assertTrue(tracker.flushOpenSessions(earlierMs).isEmpty())
+
+        val next = tracker.flushOpenSessions(earlierMs + 25_000L)
+        assertEquals(1, next.size)
+        assertEquals(earlierMs, next[0].startMs)
+        assertEquals(earlierMs + 25_000L, next[0].endMs)
+    }
 }

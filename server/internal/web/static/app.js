@@ -13,7 +13,10 @@ const pairingTokenBox = document.getElementById('pairingTokenBox');
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
+let tamperError = '';
 let timelineAbort = null;
+
+const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
 
 function pad(n) {
   return String(n).padStart(2, '0');
@@ -55,7 +58,12 @@ function showError(msg) {
   errorBanner.hidden = false;
 }
 
-function clearError() {
+// Keep an active tamper error visible until loadDirectory clears it.
+function syncErrorBanner() {
+  if (tamperError) {
+    showError(tamperError);
+    return;
+  }
   errorBanner.textContent = '';
   errorBanner.hidden = true;
 }
@@ -109,8 +117,14 @@ async function loadDirectory() {
     }
     const devData = await devRes.json();
     const profData = await profRes.json();
-    const tamperData = tamperRes.ok ? await tamperRes.json() : { events: [] };
-    clearError();
+    let tamperData = { events: [] };
+    if (tamperRes.ok) {
+      tamperData = await tamperRes.json();
+      tamperError = '';
+    } else {
+      tamperError = `The dashboard failed to load tamper alerts (HTTP ${tamperRes.status}).`;
+    }
+    syncErrorBanner();
     devicesCache = devData.devices || [];
     profilesCache = profData.profiles || [];
     tamperCache = tamperData.events || [];
@@ -335,6 +349,10 @@ function renderPairingAndTamper() {
   }
 
   const tamperWrap = document.getElementById('tamperEventsWrap');
+  if (tamperError) {
+    tamperWrap.innerHTML = `<div class="empty">${escapeHtml(tamperError)}</div>`;
+    return;
+  }
   if (tamperCache.length === 0) {
     tamperWrap.innerHTML = '<div class="empty">No tamper or signature alerts recorded.</div>';
     return;
@@ -361,7 +379,7 @@ async function generatePairingToken() {
       return;
     }
     const data = await res.json();
-    clearError();
+    syncErrorBanner();
     const exp = new Date(data.expires_at_ms).toLocaleTimeString();
     pairingTokenBox.innerHTML =
       `<strong>One-Time Pairing Token (expires ${escapeHtml(exp)}):</strong><br>` +
@@ -381,7 +399,7 @@ async function revokeDevicePairing(deviceId) {
       showError(`The dashboard failed to unpair the device (HTTP ${res.status}).`);
       return;
     }
-    clearError();
+    syncErrorBanner();
     await loadDirectory();
   } catch (err) {
     showError('The dashboard failed to unpair the device.');
@@ -408,7 +426,7 @@ async function saveProfile() {
     }
     profileIdInput.value = '';
     profileNameInput.value = '';
-    clearError();
+    syncErrorBanner();
     await loadDirectory();
     await loadTimeline();
   } catch (err) {
@@ -425,7 +443,7 @@ async function deleteProfile(profileId) {
       showError(`The dashboard failed to delete the profile (HTTP ${res.status}).`);
       return;
     }
-    clearError();
+    syncErrorBanner();
     await loadDirectory();
     await loadTimeline();
   } catch (err) {
@@ -445,7 +463,7 @@ async function assignDeviceProfile(deviceId, profileId) {
       showError(errBody.error || `The dashboard failed to assign the device (HTTP ${res.status}).`);
       return;
     }
-    clearError();
+    syncErrorBanner();
     await loadDirectory();
     await loadTimeline();
   } catch (err) {
@@ -455,7 +473,14 @@ async function assignDeviceProfile(deviceId, profileId) {
 
 async function loadTimeline() {
   const sel = parseSelection(deviceSelect.value);
-  if (!sel) return;
+  if (!sel) {
+    if (timelineAbort) {
+      timelineAbort.abort();
+      timelineAbort = null;
+    }
+    clearSummary();
+    return;
+  }
   renderHealthForSelection(sel);
 
   const range = parseLocalDayRange(dateInput.value);
@@ -483,7 +508,7 @@ async function loadTimeline() {
       return;
     }
     const data = await res.json();
-    clearError();
+    syncErrorBanner();
     renderSummary(data);
   } catch (err) {
     if (err && err.name === 'AbortError') {
@@ -511,6 +536,21 @@ function renderAxisLabels(axis, buckets) {
   }
 }
 
+function clearSummary() {
+  document.getElementById('metricScreen').textContent = '--';
+  document.getElementById('metricForeground').textContent = '--';
+  document.getElementById('metricPip').textContent = '--';
+  document.getElementById('metricLocked').textContent = '--';
+  document.getElementById('metricHealth').textContent = '--';
+  document.getElementById('timeline').innerHTML = '';
+  document.getElementById('axisLabels').innerHTML = '';
+  document.getElementById('bucketDetail').textContent = DEFAULT_BUCKET_DETAIL;
+  document.getElementById('appTableWrap').innerHTML = '';
+  document.getElementById('pipTableWrap').innerHTML = '';
+  document.getElementById('lockedTableWrap').innerHTML = '';
+  document.getElementById('sessionListWrap').innerHTML = '';
+}
+
 function renderSummary(data) {
   document.getElementById('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
   document.getElementById('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
@@ -523,6 +563,7 @@ function renderSummary(data) {
   const axis = document.getElementById('axisLabels');
   const detail = document.getElementById('bucketDetail');
   timeline.innerHTML = '';
+  detail.textContent = DEFAULT_BUCKET_DETAIL;
 
   const buckets = data.buckets || [];
   const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;

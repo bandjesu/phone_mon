@@ -60,7 +60,8 @@ object MtlsSslContextBuilder {
         clientP12Password: CharArray?,
         customCaPemBytes: ByteArray? = null,
         connectTimeoutSec: Long = 15,
-        readTimeoutSec: Long = 30
+        readTimeoutSec: Long = 30,
+        callTimeoutSec: Long = 60
     ): OkHttpClient {
         val tls = buildTlsMaterial(clientP12Bytes, clientP12Password, customCaPemBytes)
         return OkHttpClient.Builder()
@@ -71,6 +72,7 @@ object MtlsSslContextBuilder {
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .callTimeout(callTimeoutSec, TimeUnit.SECONDS)
             .build()
     }
 
@@ -84,7 +86,8 @@ object MtlsSslContextBuilder {
         val ks = KeyStore.getInstance(KeyStore.getDefaultType())
         ks.load(null, null)
 
-        // Include system trust anchors alongside custom CA certificates.
+        // Trust system root CAs alongside custom CA certificates.
+        // This keeps public server certificates valid when an operator also loads a custom CA.
         val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
         systemTmf.init(null as KeyStore?)
         val systemTm = systemTmf.trustManagers.filterIsInstance<X509TrustManager>().first()

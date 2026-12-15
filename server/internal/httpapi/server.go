@@ -8,7 +8,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
+	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -68,7 +71,7 @@ func NewHandler(cfg Config) http.Handler {
 		mux.Handle("/", http.FileServer(http.FS(cfg.StaticFS)))
 	}
 
-	return securityHeaders(mux)
+	return securityHeaders(csrfProtect(mux))
 }
 
 func normalizePrefix(p string) string {
@@ -125,7 +128,13 @@ func handleIngestPing(
 			}
 		}
 		if store != nil {
-			if err := store.RecordServerCheckin(r.Context(), deviceID, "ping", cn, now().UnixMilli()); err != nil {
+			nowMs := now().UnixMilli()
+			if err := store.RecordServerCheckin(r.Context(), deviceID, "ping", cn, nowMs); err != nil {
+				if errors.Is(err, storage.ErrDeviceOwnerMismatch) {
+					recordTamperBestEffort(r, store, deviceID, "ping_cert_mismatch", "client cert CN does not own device_id", nowMs)
+					writeJSONError(w, http.StatusForbidden, "client certificate does not own device_id")
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, "server failed to record check-in")
 				return
 			}
@@ -177,7 +186,7 @@ func handleIngestPair(
 			return
 		}
 		nowMs := now().UnixMilli()
-		if absInt64(nowMs-req.TimestampMs) > deviceauth.MaxClockSkewMs {
+		if !isWithinClockSkew(nowMs, req.TimestampMs, deviceauth.MaxClockSkewMs) {
 			recordTamperBestEffort(r, store, req.DeviceID, "pair_clock_skew", "pairing timestamp outside allowed window", nowMs)
 			writeJSONError(w, http.StatusUnauthorized, "pairing timestamp exceeds allowed clock skew")
 			return
@@ -312,8 +321,12 @@ func handleIngestReport(
 		nowMs := now().UnixMilli()
 		needSig := requireDeviceSig
 		if !needSig {
-			if _, keyErr := store.GetDeviceKey(r.Context(), batch.DeviceID); keyErr == nil {
+			_, keyErr := store.GetDeviceKey(r.Context(), batch.DeviceID)
+			if keyErr == nil {
 				needSig = true
+			} else if !errors.Is(keyErr, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to load device key")
+				return
 			}
 		}
 
@@ -338,7 +351,7 @@ func handleIngestReport(
 			}
 			if errors.Is(err, storage.ErrSequenceReplay) {
 				recordTamperBestEffort(r, store, batch.DeviceID, "report_seq_replay", "sequence number is not newer than last accepted sequence", nowMs)
-				writeJSONError(w, http.StatusConflict, "request sequence number is replayed or rolled back")
+				writeJSONError(w, http.StatusConflict, "request sequence number repeats or decreases")
 				return
 			}
 			if errors.Is(err, storage.ErrNotFound) {
@@ -380,7 +393,7 @@ func verifySignedRequest(
 		return 0, http.StatusUnauthorized, "request omits required device signature headers"
 	}
 	tsMs, err := strconv.ParseInt(tsRaw, 10, 64)
-	if err != nil || absInt64(nowMs-tsMs) > deviceauth.MaxClockSkewMs {
+	if err != nil || !isWithinClockSkew(nowMs, tsMs, deviceauth.MaxClockSkewMs) {
 		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", "signed timestamp outside allowed skew", nowMs)
 		return 0, http.StatusUnauthorized, "signed timestamp exceeds allowed clock skew"
 	}
@@ -425,11 +438,17 @@ func recordTamperBestEffort(r *http.Request, store storage.Store, deviceID, even
 	_ = store.RecordTamperEvent(r.Context(), deviceID, eventType, details, nowMs)
 }
 
-func absInt64(v int64) int64 {
-	if v < 0 {
-		return -v
+func isWithinClockSkew(nowMs, tsMs, maxSkewMs int64) bool {
+	if tsMs <= 0 || maxSkewMs < 0 {
+		return false
 	}
-	return v
+	if nowMs < math.MinInt64+maxSkewMs {
+		return tsMs <= nowMs+maxSkewMs
+	}
+	if nowMs > math.MaxInt64-maxSkewMs {
+		return tsMs >= nowMs-maxSkewMs
+	}
+	return tsMs >= nowMs-maxSkewMs && tsMs <= nowMs+maxSkewMs
 }
 
 func handleStartPairing(store storage.Store, now func() time.Time) http.HandlerFunc {
@@ -538,6 +557,10 @@ func handleListDevices(store storage.Store) http.HandlerFunc {
 const maxControlBodyBytes = 16 * 1024
 
 func decodeSingleJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) (int, string) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return http.StatusUnsupportedMediaType, "request requires Content-Type application/json"
+	}
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer func() {
 		// Request body close errors do not affect an already decoded or rejected response.
@@ -729,18 +752,26 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 				writeJSONError(w, http.StatusNotFound, "profile does not exist")
 				return
 			}
-			if err == nil {
-				heartbeats, checkins, err = store.QueryProfileHealth(r.Context(), profileID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
+				return
+			}
+			heartbeats, checkins, err = store.QueryProfileHealth(r.Context(), profileID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
+				return
 			}
 		} else {
 			apps, pips, media, err = store.QuerySessions(r.Context(), deviceID, startMs, endMs)
-			if err == nil {
-				heartbeats, checkins, err = store.QueryHealth(r.Context(), deviceID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
+				return
 			}
-		}
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
-			return
+			heartbeats, checkins, err = store.QueryHealth(r.Context(), deviceID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
+				return
+			}
 		}
 		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, apps, pips, media)
 		aggregate.AttachHealth(&summary, heartbeats, checkins)
@@ -773,6 +804,49 @@ func extractClientCertCN(r *http.Request, headerName string, required bool) (str
 		return "", 0, ""
 	}
 	return cn, 0, ""
+}
+
+func csrfProtect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") && isMutatingMethod(r.Method) {
+			if errMsg := validateSameOrigin(r); errMsg != "" {
+				writeJSONError(w, http.StatusForbidden, errMsg)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodDelete, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSameOrigin(r *http.Request) string {
+	if sfsVals := r.Header.Values("Sec-Fetch-Site"); len(sfsVals) > 0 {
+		if len(sfsVals) > 1 {
+			return "server rejects cross-site request"
+		}
+		sfs := strings.TrimSpace(sfsVals[0])
+		if sfs != "same-origin" && sfs != "none" {
+			return "server rejects cross-site request"
+		}
+	}
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) > 1 {
+			return "server rejects mismatched origin"
+		}
+		originURL, err := url.Parse(strings.TrimSpace(origins[0]))
+		if err != nil || originURL.Host == "" || !strings.EqualFold(originURL.Host, r.Host) {
+			return "server rejects mismatched origin"
+		}
+	}
+	return ""
 }
 
 func securityHeaders(next http.Handler) http.Handler {

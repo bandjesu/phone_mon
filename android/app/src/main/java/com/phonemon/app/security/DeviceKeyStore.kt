@@ -12,7 +12,7 @@ import java.security.PrivateKey
 import java.security.spec.ECGenParameterSpec
 
 /**
- * Manages a non-extractable ECDSA P-256 signing key inside Android Keystore hardware (StrongBox or TEE).
+ * Manages non-extractable ECDSA P-256 signing keys inside Android Keystore hardware (StrongBox or TEE).
  */
 class DeviceKeyStore {
     data class DeviceKeyMaterial(
@@ -22,70 +22,88 @@ class DeviceKeyStore {
         val attestationChainDer: List<ByteArray>
     )
 
-    fun hasKey(): Boolean {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        return ks.containsAlias(KEY_ALIAS)
+    fun hasKey(alias: String = DEFAULT_KEY_ALIAS): Boolean {
+        synchronized(keyLock) {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            return ks.containsAlias(alias)
+        }
     }
 
     /**
-     * Generates a fresh non-extractable hardware-backed ECDSA P-256 key pair for pairing.
+     * Generates a non-extractable ECDSA P-256 key pair in Android Keystore for pairing.
      */
-    fun generatePairingKey(attestationChallenge: ByteArray?): DeviceKeyMaterial {
+    fun generatePairingKey(
+        attestationChallenge: ByteArray?,
+        alias: String = DEFAULT_KEY_ALIAS
+    ): DeviceKeyMaterial {
         synchronized(keyLock) {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
             }
-            generateKeyInternal(attestationChallenge)
-            return readKeyMaterialLocked(ks)
+            generateKeyInternal(alias, attestationChallenge)
+            return readKeyMaterialLocked(ks, alias)
         }
     }
 
-    fun getOrCreateKey(): DeviceKeyMaterial {
+    fun getOrCreateKey(alias: String = DEFAULT_KEY_ALIAS): DeviceKeyMaterial {
         synchronized(keyLock) {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (!ks.containsAlias(KEY_ALIAS)) {
-                generateKeyInternal(null)
+            if (!ks.containsAlias(alias)) {
+                generateKeyInternal(alias, null)
             }
-            return readKeyMaterialLocked(ks)
+            return readKeyMaterialLocked(ks, alias)
         }
     }
 
-    fun sign(payload: ByteArray): ByteArray {
+    fun sign(payload: ByteArray, alias: String = DEFAULT_KEY_ALIAS): ByteArray {
         synchronized(keyLock) {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val privateKey = ks.getKey(KEY_ALIAS, null) as? PrivateKey
+            val privateKey = ks.getKey(alias, null) as? PrivateKey
                 ?: throw IllegalStateException("Device signing key does not exist. Pair this device first.")
             return RequestSigner.signEcdsaSha256(privateKey, payload)
         }
     }
 
-    private fun generateKeyInternal(attestationChallenge: ByteArray?) {
+    fun deleteKey(alias: String = DEFAULT_KEY_ALIAS) {
+        synchronized(keyLock) {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
+            }
+        }
+    }
+
+    private fun generateKeyInternal(alias: String, attestationChallenge: ByteArray?) {
         val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                kpg.initialize(buildSpec(useStrongBox = true, attestationChallenge = attestationChallenge))
+                kpg.initialize(buildSpec(alias, useStrongBox = true, attestationChallenge = attestationChallenge))
                 kpg.generateKeyPair()
                 return
             } catch (_: StrongBoxUnavailableException) {
-                // Fall back to TEE hardware Keystore on devices without a dedicated StrongBox chip.
+                // Use TEE hardware Keystore on devices without a dedicated StrongBox chip.
             } catch (_: Exception) {
-                // Retry without StrongBox or attestation challenge if the OEM Keymaster rejects it.
+                // Retry without StrongBox or an attestation challenge if the OEM Keymaster rejects the request.
             }
         }
         try {
-            kpg.initialize(buildSpec(useStrongBox = false, attestationChallenge = attestationChallenge))
+            kpg.initialize(buildSpec(alias, useStrongBox = false, attestationChallenge = attestationChallenge))
             kpg.generateKeyPair()
         } catch (_: Exception) {
-            // Fall back to standard TEE key generation when key attestation is unsupported on this device.
-            kpg.initialize(buildSpec(useStrongBox = false, attestationChallenge = null))
+            // Generate a standard TEE key when this device does not support key attestation.
+            kpg.initialize(buildSpec(alias, useStrongBox = false, attestationChallenge = null))
             kpg.generateKeyPair()
         }
     }
 
-    private fun buildSpec(useStrongBox: Boolean, attestationChallenge: ByteArray?): KeyGenParameterSpec {
+    private fun buildSpec(
+        alias: String,
+        useStrongBox: Boolean,
+        attestationChallenge: ByteArray?
+    ): KeyGenParameterSpec {
         val builder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_SIGN
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -100,11 +118,11 @@ class DeviceKeyStore {
         return builder.build()
     }
 
-    private fun readKeyMaterialLocked(ks: KeyStore): DeviceKeyMaterial {
-        val chain = ks.getCertificateChain(KEY_ALIAS)?.map { it.encoded } ?: emptyList()
-        val pub = ks.getCertificate(KEY_ALIAS)?.publicKey
+    private fun readKeyMaterialLocked(ks: KeyStore, alias: String): DeviceKeyMaterial {
+        val chain = ks.getCertificateChain(alias)?.map { it.encoded } ?: emptyList()
+        val pub = ks.getCertificate(alias)?.publicKey
             ?: throw IllegalStateException("Device signing certificate is missing.")
-        val privateKey = ks.getKey(KEY_ALIAS, null) as? PrivateKey
+        val privateKey = ks.getKey(alias, null) as? PrivateKey
             ?: throw IllegalStateException("Device signing private key is missing.")
         val spki = pub.encoded
         val hardwareBacked = isHardwareBacked(privateKey)
@@ -129,14 +147,14 @@ class DeviceKeyStore {
                 info.isInsideSecureHardware
             }
         } catch (_: Exception) {
-            // Return false when the device Keystore provider cannot report KeyInfo hardware status.
+            // Return false when the Keystore provider cannot report KeyInfo hardware status.
             false
         }
     }
 
     companion object {
+        const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
         private val keyLock = Any()
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "phonemon_device_signing_key"
     }
 }

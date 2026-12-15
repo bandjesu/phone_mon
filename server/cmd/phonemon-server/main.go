@@ -188,7 +188,9 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 				return fmt.Errorf("close server: %w", closeErr)
 			}
 			// Drain shutdownErrCh after forced close. Shutdown returns ErrServerClosed or context error.
-			_ = <-shutdownErrCh
+			if shutdownErr := <-shutdownErrCh; shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
+				log.Printf("server shutdown after forced close: %v", shutdownErr)
+			}
 		} else {
 			if shutdownErr := <-shutdownErrCh; shutdownErr != nil {
 				return fmt.Errorf("stop server: %w", shutdownErr)

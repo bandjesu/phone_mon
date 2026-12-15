@@ -46,7 +46,7 @@ object SyncScheduler {
     fun ensureScheduled(context: Context) {
         val config = AppConfig(context)
         val intervalMinutes = config.reportIntervalMinutes.toLong()
-        // Run without a network constraint so local heartbeats and usage events record offline.
+        // Omit the network constraint so the worker records local heartbeats and usage events offline.
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
             .build()
@@ -86,6 +86,7 @@ object SyncRunner {
     )
 
     private val syncInProgress = AtomicBoolean(false)
+    private val collectionLock = Any()
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
     private const val INITIAL_LOOKBACK_MS = 24L * 60L * 60L * 1000L
@@ -104,7 +105,7 @@ object SyncRunner {
         val appVersion = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
         } catch (_: PackageManager.NameNotFoundException) {
-            // Fall back to the default version when PackageManager cannot resolve this package.
+            // Use the default version when PackageManager cannot find this package.
             "1.0.0"
         }
         val hb = HeartbeatRecord(
@@ -141,10 +142,7 @@ object SyncRunner {
         val config = AppConfig(context)
         val nowMs = System.currentTimeMillis()
         try {
-            collectUsageEvents(context, nowMs)
-            PipAccessibilityService.checkpointActive()
-            MediaMonitorService.checkpointActive()
-            recordLocalHeartbeat(context, source = "periodic", nowMs = nowMs)
+            collectLocalSnapshot(context, source = "periodic", nowMs = nowMs)
         } catch (e: Exception) {
             val msg = SyncProtocol.truncateStatus("Local collection error: ${e.javaClass.simpleName}: ${e.message}")
             config.lastSyncStatus = msg
@@ -152,57 +150,68 @@ object SyncRunner {
         }
 
         if (!canUploadNow(context, config.wifiOnly)) {
-            val msg = "Queued local heartbeat; waiting for allowed network."
+            val msg = "Saved local heartbeat. Waiting for an allowed network."
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
         return syncOnce(context, recordHeartbeat = false)
     }
 
+    private fun collectLocalSnapshot(context: Context, source: String, nowMs: Long) {
+        synchronized(collectionLock) {
+            collectUsageEvents(context, nowMs)
+            PipAccessibilityService.checkpointActive()
+            MediaMonitorService.checkpointActive()
+            recordLocalHeartbeat(context, source = source, nowMs = nowMs)
+        }
+    }
+
     fun collectUsageEvents(context: Context, nowMs: Long = System.currentTimeMillis()) {
-        if (!PermissionHelper.isUsageAccessGranted(context)) return
-        val config = AppConfig(context)
-        val previousQueryMs = config.lastUsageQueryMs
+        synchronized(collectionLock) {
+            if (!PermissionHelper.isUsageAccessGranted(context)) return
+            val config = AppConfig(context)
+            val previousQueryMs = config.lastUsageQueryMs
 
-        // Reset cursor and carry-over state when the system clock moves backward.
-        val startMs = if (previousQueryMs > nowMs) {
-            config.lastUsageQueryMs = 0L
-            config.usageCarryOverState = null
-            nowMs - INITIAL_LOOKBACK_MS
-        } else if (previousQueryMs > 0L) {
-            previousQueryMs.coerceAtLeast(nowMs - SEVEN_DAYS_MS)
-        } else {
-            nowMs - INITIAL_LOOKBACK_MS
-        }
-        if (nowMs <= startMs) return
+            // Reset the cursor and carry-over state when the system clock moves backward.
+            val startMs = if (previousQueryMs > nowMs) {
+                config.lastUsageQueryMs = 0L
+                config.usageCarryOverState = null
+                nowMs - INITIAL_LOOKBACK_MS
+            } else if (previousQueryMs > 0L) {
+                previousQueryMs.coerceAtLeast(nowMs - SEVEN_DAYS_MS)
+            } else {
+                nowMs - INITIAL_LOOKBACK_MS
+            }
+            if (nowMs <= startMs) return
 
-        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-        val events = usm.queryEvents(startMs, nowMs) ?: return
-        val rawList = mutableListOf<UsageEventParser.RawUsageEvent>()
-        val ev = UsageEvents.Event()
-        while (events.hasNextEvent()) {
-            events.getNextEvent(ev)
-            rawList.add(
-                UsageEventParser.RawUsageEvent(
-                    timestampMs = ev.timeStamp,
-                    packageName = ev.packageName ?: "",
-                    eventType = ev.eventType,
-                    className = ev.className ?: ""
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val events = usm.queryEvents(startMs, nowMs) ?: return
+            val rawList = mutableListOf<UsageEventParser.RawUsageEvent>()
+            val ev = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(ev)
+                rawList.add(
+                    UsageEventParser.RawUsageEvent(
+                        timestampMs = ev.timeStamp,
+                        packageName = ev.packageName ?: "",
+                        eventType = ev.eventType,
+                        className = ev.className ?: ""
+                    )
                 )
-            )
-        }
+            }
 
-        val parsed = UsageEventParser.parseIncremental(
-            events = rawList,
-            windowEndMs = nowMs,
-            previousStateJson = config.usageCarryOverState
-        ) { pkg ->
-            PermissionHelper.resolveAppLabel(context, pkg)
+            val parsed = UsageEventParser.parseIncremental(
+                events = rawList,
+                windowEndMs = nowMs,
+                previousStateJson = config.usageCarryOverState
+            ) { pkg ->
+                PermissionHelper.resolveAppLabel(context, pkg)
+            }
+            val db = (context.applicationContext as PhoneMonApp).database
+            db.insertAppSessions(parsed.sessions)
+            config.usageCarryOverState = parsed.nextStateJson
+            config.lastUsageQueryMs = nowMs
         }
-        val db = (context.applicationContext as PhoneMonApp).database
-        db.insertAppSessions(parsed.sessions)
-        config.usageCarryOverState = parsed.nextStateJson
-        config.lastUsageQueryMs = nowMs
     }
 
     fun pairDevice(context: Context, rawPairingToken: String): Outcome {
@@ -217,21 +226,28 @@ object SyncRunner {
         }
         val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
 
-        val deviceIdValidation = ConfigValidator.validateDeviceId(config.deviceId)
-        if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
-            return Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
-        }
-        val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
-
         var client: OkHttpClient? = null
+        val keyStore = DeviceKeyStore()
+        var stagingAlias: String? = null
+        var aliasSwitched = false
         return try {
+            val deviceIdValidation = ConfigValidator.validateDeviceId(config.deviceId)
+            if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
+                return Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+            }
+            val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
+
             val nowMs = System.currentTimeMillis()
             val tokenHash = RequestSigner.hashToken(token)
-            val keyStore = DeviceKeyStore()
-            val keyMaterial = keyStore.generatePairingKey(tokenHash.toByteArray(Charsets.UTF_8))
+            val candidateAlias = "${DeviceKeyStore.DEFAULT_KEY_ALIAS}_${UUID.randomUUID()}"
+            stagingAlias = candidateAlias
+            val keyMaterial = keyStore.generatePairingKey(
+                tokenHash.toByteArray(Charsets.UTF_8),
+                candidateAlias
+            )
             val spkiHash = RequestSigner.sha256Hex(keyMaterial.publicKeySpkiDer)
             val canonical = RequestSigner.canonicalPairPayload(deviceId, tokenHash, nowMs, spkiHash)
-            val signature = keyStore.sign(canonical)
+            val signature = keyStore.sign(canonical, candidateAlias)
 
             val attestArr = JSONArray()
             for (certDer in keyMaterial.attestationChainDer) {
@@ -259,10 +275,16 @@ object SyncRunner {
                 if (resp.isSuccessful) {
                     val obj = JSONObject(body)
                     if (obj.optString("status") == "paired") {
+                        val previousAlias = config.activeKeyAlias
+                        config.activeKeyAlias = candidateAlias
+                        aliasSwitched = true
                         config.isPaired = true
                         config.pairedKeyFingerprint = keyMaterial.fingerprintHex
                         config.pairedHardwareBacked = keyMaterial.hardwareBacked
                         config.resetSequenceNumber()
+                        if (previousAlias != candidateAlias) {
+                            deleteKeySafely(keyStore, previousAlias)
+                        }
                         val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
                         Outcome(
                             true,
@@ -287,6 +309,12 @@ object SyncRunner {
         } catch (e: Exception) {
             Outcome(false, SyncProtocol.truncateStatus("Pairing failed: ${e.javaClass.simpleName}: ${e.message}"), SyncOutcomeKind.PERMANENT_FAILURE)
         } finally {
+            if (!aliasSwitched) {
+                val aliasToDelete = stagingAlias
+                if (aliasToDelete != null) {
+                    deleteKeySafely(keyStore, aliasToDelete)
+                }
+            }
             closeHttpClient(client)
         }
     }
@@ -325,6 +353,12 @@ object SyncRunner {
                 SyncProtocol.truncateStatus("TLS error: ${e.message ?: e.javaClass.simpleName}"),
                 SyncOutcomeKind.PERMANENT_FAILURE
             )
+        } catch (e: IllegalStateException) {
+            Outcome(
+                false,
+                SyncProtocol.truncateStatus("Keystore error: ${e.message ?: e.javaClass.simpleName}"),
+                SyncOutcomeKind.PERMANENT_FAILURE
+            )
         } catch (e: IllegalArgumentException) {
             Outcome(
                 false,
@@ -352,10 +386,7 @@ object SyncRunner {
         return try {
             val nowMs = System.currentTimeMillis()
             if (recordHeartbeat) {
-                collectUsageEvents(context, nowMs)
-                PipAccessibilityService.checkpointActive()
-                MediaMonitorService.checkpointActive()
-                recordLocalHeartbeat(context, source = "sync", nowMs = nowMs)
+                collectLocalSnapshot(context, source = "sync", nowMs = nowMs)
             }
 
             val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
@@ -454,6 +485,10 @@ object SyncRunner {
             val msg = SyncProtocol.truncateStatus("TLS error: ${e.message ?: e.javaClass.simpleName}")
             config.lastSyncStatus = msg
             Outcome(false, msg, SyncOutcomeKind.PERMANENT_FAILURE)
+        } catch (e: IllegalStateException) {
+            val msg = SyncProtocol.truncateStatus("Keystore error: ${e.message ?: e.javaClass.simpleName}")
+            config.lastSyncStatus = msg
+            Outcome(false, msg, SyncOutcomeKind.PERMANENT_FAILURE)
         } catch (e: IllegalArgumentException) {
             val msg = SyncProtocol.truncateStatus("Configuration error: ${e.message ?: e.javaClass.simpleName}")
             config.lastSyncStatus = msg
@@ -485,7 +520,7 @@ object SyncRunner {
         val seq = config.nextSequenceNumber()
         val bodyHash = RequestSigner.sha256Hex(bodyBytes)
         val canonical = RequestSigner.canonicalRequestPayload(method, path, deviceId, tsMs, seq, bodyHash)
-        val sig = DeviceKeyStore().sign(canonical)
+        val sig = DeviceKeyStore().sign(canonical, config.activeKeyAlias)
         builder
             .header(RequestSigner.HEADER_DEVICE_ID, deviceId)
             .header(RequestSigner.HEADER_TIMESTAMP, tsMs.toString())
@@ -495,15 +530,23 @@ object SyncRunner {
 
     private fun buildHttpClient(context: Context): OkHttpClient {
         val store = ClientCertStore(context)
-        val password = store.loadClientCertPassword()
+        val snapshot = store.loadTlsSnapshot()
         return try {
             MtlsSslContextBuilder.buildClient(
-                clientP12Bytes = store.loadClientCertBytes(),
-                clientP12Password = password,
-                customCaPemBytes = store.loadCustomCaBytes()
+                clientP12Bytes = snapshot.p12Bytes,
+                clientP12Password = snapshot.p12Password,
+                customCaPemBytes = snapshot.customCaBytes
             )
         } finally {
-            password.fill('\u0000')
+            snapshot.clear()
+        }
+    }
+
+    private fun deleteKeySafely(keyStore: DeviceKeyStore, alias: String) {
+        try {
+            keyStore.deleteKey(alias)
+        } catch (_: Exception) {
+            // Ignore Keystore deletion errors so cleanup does not hide the primary outcome.
         }
     }
 

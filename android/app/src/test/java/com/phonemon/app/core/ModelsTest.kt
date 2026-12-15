@@ -104,8 +104,68 @@ class ModelsTest {
 
         val json = JSONObject(payload.toJsonString())
         assertFalse(json.has("heartbeat"))
+        assertFalse(json.has("heartbeats"))
         assertEquals(0, json.getJSONArray("app_sessions").length())
         assertEquals(0, json.getJSONArray("pip_sessions").length())
         assertEquals(0, json.getJSONArray("media_sessions").length())
+    }
+
+    @Test
+    fun serializesHeartbeatsArrayWithIntervalAndSource() {
+        val payload = ReportBatchPayload(
+            batchId = "batch-3",
+            deviceId = "dev-3",
+            deviceLabel = "Pixel 9",
+            sentAtMs = 1_700_000_900_000L,
+            appSessions = emptyList(),
+            pipSessions = emptyList(),
+            mediaSessions = emptyList(),
+            heartbeat = null,
+            heartbeats = listOf(
+                HeartbeatRecord(
+                    timestampMs = 1_700_000_100_000L,
+                    usageAccessGranted = true,
+                    notificationAccessGranted = false,
+                    accessibilityEnabled = true,
+                    batteryOptIgnored = true,
+                    appVersion = "1.2.0",
+                    androidSdk = 35,
+                    deviceModel = "Pixel 9",
+                    reportIntervalMinutes = 15,
+                    source = "periodic"
+                ),
+                HeartbeatRecord(
+                    timestampMs = 1_700_000_900_000L,
+                    usageAccessGranted = true,
+                    notificationAccessGranted = true,
+                    accessibilityEnabled = true,
+                    batteryOptIgnored = true,
+                    appVersion = "1.2.0",
+                    androidSdk = 35,
+                    deviceModel = "Pixel 9",
+                    reportIntervalMinutes = 30,
+                    source = "manual"
+                )
+            )
+        )
+
+        val json = JSONObject(payload.toJsonString())
+        assertFalse(json.has("heartbeat"))
+        assertTrue(json.has("heartbeats"))
+
+        val hbArr = json.getJSONArray("heartbeats")
+        assertEquals(2, hbArr.length())
+
+        val first = hbArr.getJSONObject(0)
+        assertEquals(1_700_000_100_000L, first.getLong("timestamp_ms"))
+        assertEquals(15, first.getInt("report_interval_minutes"))
+        assertEquals("periodic", first.getString("source"))
+        assertFalse(first.getBoolean("notification_access_granted"))
+
+        val second = hbArr.getJSONObject(1)
+        assertEquals(1_700_000_900_000L, second.getLong("timestamp_ms"))
+        assertEquals(30, second.getInt("report_interval_minutes"))
+        assertEquals("manual", second.getString("source"))
+        assertTrue(second.getBoolean("notification_access_granted"))
     }
 }

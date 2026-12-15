@@ -8,9 +8,9 @@ It supplements Google Family Link with 5-minute timelines, PiP overlap detection
 ```mermaid
 flowchart LR
   Phone["Android App (mTLS PKCS#12)"] -->|"HTTPS + Client Cert"| Proxy["Reverse Proxy (Nginx or Caddy)"]
-  Proxy -->|"POST /ingest/v1/* + X-Client-Cert-CN"| Server["phonemon-server (127.0.0.1:8080)"]
+  Proxy -->|"GET/POST /ingest/v1/* + X-Client-Cert-CN"| Server["phonemon-server (127.0.0.1:8080)"]
   Browser["LAN Parent Browser"] -->|"HTTPS (Private LAN)"| Proxy
-  Proxy -->|"GET / and /api/v1/*"| Server
+  Proxy -->|"GET/POST/DELETE / and /api/v1/*"| Server
   Server -->|"SQLite WAL (0600)"| DB["SQLite Database"]
 ```
 
@@ -36,42 +36,44 @@ Place the Go server behind a reverse proxy such as Nginx or Caddy.
 1. Restrict `/` and `/api/v1/` to private LAN IP ranges.
 1. Start `phonemon-server` on `127.0.0.1:8080` with `-require-cert-header` enabled (the default).
 
-The server enforces five core protections:
+The server enforces seven core protections:
 
 - **Fail-closed certificate header check**: `-require-cert-header` defaults to `true`. The server rejects ingest requests that omit the certificate header (`401`) or send duplicate headers (`400`).
 - **Client certificate CN normalization**: The parser extracts the `CN=` value from bare CN strings, OpenSSL slash-delimited DNs (`/CN=kid-phone-1`), and RFC 2253 comma-delimited DNs (`CN=kid-phone-1,O=Org`).
-- **Device ownership binding**: SQLite binds each `device_id` to its first `client_cert_cn`. Ingest requests for an existing `device_id` with a different `client_cert_cn` fail with HTTP `403`.
+- **Device ownership binding**: SQLite binds each `device_id` to its first `client_cert_cn`. Ingest requests (`ping`, `pair`, and `report`) for an existing `device_id` with a different `client_cert_cn` fail with HTTP `403`.
+- **Same-origin dashboard protection**: `POST`, `DELETE`, `PUT`, and `PATCH` requests to `/api/v1/*` check `Sec-Fetch-Site` (`same-origin` or `none`) and compare `Origin` against `Host` (`403` on mismatch).
+- **JSON media type check**: `POST /ingest/v1/pair`, `/api/v1/profiles`, `/api/v1/devices/profile`, and non-empty `/api/v1/pairing/start` requests require `Content-Type: application/json` (`415` otherwise).
 - **Browser and cache headers**: All responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. All JSON responses set `Cache-Control: no-store`.
-- **Database file permissions**: `phonemon-server` sets mode `0600` on file-backed SQLite databases and enables WAL mode and foreign keys.
+- **Database file permissions**: `phonemon-server` sets mode `0600` on file-backed SQLite databases and their `-wal` and `-shm` sidecar files, and enables WAL mode and foreign keys.
 
 The Android app enforces four local protections:
 
-- **Hardware-backed signing key**: `DeviceKeyStore` generates a non-extractable ECDSA P-256 key pair inside Android Keystore hardware (StrongBox with TEE fallback). The private key never leaves secure hardware and cannot move to another app.
-- **Anti-replay and tamper detection**: Each report carries signed headers (`X-PhoneMon-Device-Id`, `X-PhoneMon-Timestamp`, `X-PhoneMon-Seq`, `X-PhoneMon-Signature`) covering the request method, path, timestamp, monotonic sequence number, and SHA-256 body hash. The server rejects invalid signatures (`401`), stale timestamps (`401`), and replayed sequence numbers (`409`), and logs every failure in `tamper_events`.
-- **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects.
+- **Hardware-backed signing key**: `DeviceKeyStore` generates a non-extractable ECDSA P-256 key pair inside Android Keystore hardware (StrongBox with TEE fallback). The private key never leaves secure hardware and cannot move to another app. Pairing generates a staging key alias and replaces the active key only after the server accepts pairing.
+- **Anti-replay and tamper detection**: Each signed request carries headers (`X-PhoneMon-Device-Id`, `X-PhoneMon-Timestamp`, `X-PhoneMon-Seq`, `X-PhoneMon-Signature`) covering the method, path, device ID, timestamp, sequence number, and SHA-256 body hash. The server rejects invalid signatures (`401`), stale timestamps (`401`), and replayed sequence numbers (`409`), and logs every failure in `tamper_events`.
+- **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects. When you import a custom server CA PEM, `MtlsSslContextBuilder` adds it alongside system root CAs.
 - **Private key storage and backup exclusion**: `ClientCertStore` writes the `.p12` bundle and optional custom CA PEM file to app-private storage. It encrypts the `.p12` password with an Android Keystore AES-256-GCM key. `AndroidManifest.xml` sets `android:allowBackup="false"`, and `data_extraction_rules.xml` excludes all app domains from cloud backups and device transfers.
 
 ## HTTP routes
 
 With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves eleven routes:
 
-| Route                                  | Exposure            | Behavior                                                                                                                                     |
-| -------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /ingest/v1/ping`                  | Public (mTLS proxy) | Checks client cert header and optional device signature. Records live check-ins and returns `200` with `paired_verified`.                    |
-| `POST /ingest/v1/pair`                 | Public (mTLS proxy) | Consumes one-time pairing token and binds a device ECDSA P-256 public key (`200`, `401` bad token/sig, `409` already paired).                |
-| `POST /ingest/v1/report`               | Public (mTLS proxy) | Checks device signature and monotonic sequence, then stores one JSON batch (max 4 MiB). Returns `200`, `400`, `401`, `403`, `409`, or `413`. |
-| `GET /api/v1/devices`                  | Private LAN         | Lists registered devices, pairing status, `profile_id`, and latest heartbeat sorted by `last_seen_ms`.                                       |
-| `POST /api/v1/devices/profile`         | Private LAN         | Assigns one `device_id` to a `profile_id`, or unassigns it when `profile_id` is empty.                                                       |
-| `DELETE /api/v1/devices/pairing`       | Private LAN         | Deletes the stored hardware key for `device_id` so the operator can re-pair the device.                                                      |
-| `POST /api/v1/pairing/start`           | Private LAN         | Generates a 10-minute one-time pairing token for enrolling one phone.                                                                        |
-| `GET /api/v1/tamper`                   | Private LAN         | Lists recent rejected signature, replay, and unauthorized pairing alerts.                                                                    |
-| `GET / POST / DELETE /api/v1/profiles` | Private LAN         | Lists, saves, or deletes child profiles. Deleting a profile unassigns its devices and keeps device telemetry.                                |
-| `GET /api/v1/timeline`                 | Private LAN         | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`).             |
-| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with per-device, per-profile, pairing, and tamper views.                                            |
+| Route                                  | Exposure            | Behavior                                                                                                                                                          |
+| -------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /ingest/v1/ping`                  | Public (mTLS proxy) | Checks client cert header, `device_id` ownership (`403` on mismatch), and optional signature (`401`). Records check-ins and returns `200` with `paired_verified`. |
+| `POST /ingest/v1/pair`                 | Public (mTLS proxy) | Requires `Content-Type: application/json` (`415`). Consumes one-time token and binds a device ECDSA P-256 key (`200`, `401`, `403`, `409`).                       |
+| `POST /ingest/v1/report`               | Public (mTLS proxy) | Checks device signature and monotonic sequence, then stores one JSON batch (max 4 MiB). Returns `200`, `400`, `401`, `403`, `409`, or `413`.                      |
+| `GET /api/v1/devices`                  | Private LAN         | Lists registered devices, pairing status, `profile_id`, and latest heartbeat sorted by `last_seen_ms`.                                                            |
+| `POST /api/v1/devices/profile`         | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Assigns `device_id` to `profile_id`, or unassigns when empty.                            |
+| `DELETE /api/v1/devices/pairing`       | Private LAN         | Checks same-origin (`403`). Deletes the stored hardware key for `device_id` so the operator can re-pair the device.                                               |
+| `POST /api/v1/pairing/start`           | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 10-minute one-time pairing token.                        |
+| `GET /api/v1/tamper`                   | Private LAN         | Lists up to 50 recent rejected signature, replay, and unauthorized pairing or check-in alerts.                                                                    |
+| `GET / POST / DELETE /api/v1/profiles` | Private LAN         | Lists, saves (`403` cross-origin, `415` media type), or deletes (`403` cross-origin) child profiles. Deleting unassigns devices and keeps telemetry.              |
+| `GET /api/v1/timeline`                 | Private LAN         | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`).                                  |
+| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with per-device, per-profile, pairing, and tamper views.                                                                 |
 
 ## Build and install the server
 
-Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), `openssl` (for client certificates).
+Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), and optional `openssl` (only needed if you run `deploy/generate-certs.sh`).
 
 1. Run the installer script (runs Go tests and installs `phonemon-server` to `$PHONEMON_INSTALL_DIR`, default `$HOME/.local/bin`):
 
@@ -79,13 +81,17 @@ Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), `openss
    ./install.sh
    ```
 
-1. Generate a private CA and a `.p12` client certificate for each phone:
+1. **Optional (skip if your reverse proxy already has an mTLS CA and client `.p12` certificate):** Generate a private CA and a `.p12` client certificate for each phone:
 
    ```bash
    ./deploy/generate-certs.sh kid-phone-1 ./certs
    ```
 
-1. Copy `certs/phonemon-ca.crt` to your reverse proxy.
+   `client-cn` (default `kid-phone-1`) must start with an alphanumeric character (`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`).
+   The script fails closed if only one of `phonemon-ca.key` or `phonemon-ca.crt` exists.
+   PhoneMon generates the per-device ECDSA P-256 signing key automatically in Android Keystore during pairing, so no other manual certificates are necessary.
+
+1. **Optional:** If you generated a new CA in Step 2, copy `certs/phonemon-ca.crt` to your reverse proxy. Otherwise, use your existing reverse proxy CA and client `.p12` bundle.
 
 1. Configure Nginx using [deploy/nginx-phonemon.conf](deploy/nginx-phonemon.conf) or Caddy using [deploy/Caddyfile](deploy/Caddyfile).
 
@@ -112,7 +118,7 @@ Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), `openss
 ## Server configuration
 
 CLI flags override environment variables.
-`phonemon-server` exits with code `2` on unknown flags, positional arguments, or non-boolean `PHONEMON_REQUIRE_CERT_HEADER` values.
+`phonemon-server` exits with code `2` on invalid flags, positional arguments, or non-boolean `PHONEMON_REQUIRE_CERT_HEADER` or `PHONEMON_REQUIRE_DEVICE_SIG` values.
 
 | Flag or tool           | Environment variable           | Default            | Purpose                                                          |
 | ---------------------- | ------------------------------ | ------------------ | ---------------------------------------------------------------- |
@@ -162,6 +168,8 @@ The app targets API 35 with minimum SDK 26.
 1. Tap **Save Settings**.
 
 1. Enter the `.p12` password, tap **Import Client Certificate (.p12)**, and select `kid-phone-1.p12`.
+
+1. If your reverse proxy uses a private server CA, tap **Import Custom CA (.pem, optional)** and select the CA file.
 
 1. Delete `kid-phone-1.p12` from the Downloads folder after import.
 

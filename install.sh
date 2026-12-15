@@ -3,11 +3,21 @@ set -euo pipefail
 CDPATH=""
 
 # Install the PhoneMon Go server binary.
-# Checks prerequisites, runs Go tests, and builds one self-contained binary.
+# Check prerequisites, run Go tests, and build one self-contained binary.
 
-ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL_DIR="${PHONEMON_INSTALL_DIR:-$HOME/.local/bin}"
-BIN_PATH="$INSTALL_DIR/phonemon-server"
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="${PHONEMON_INSTALL_DIR-$HOME/.local/bin}"
+
+if [[ -z "$INSTALL_DIR" ]]; then
+  echo "Error: Set a non-empty PHONEMON_INSTALL_DIR." >&2
+  exit 2
+fi
+
+while [[ "$INSTALL_DIR" != "/" && "$INSTALL_DIR" == */ ]]; do
+  INSTALL_DIR="${INSTALL_DIR%/}"
+done
+
+BIN_PATH="${INSTALL_DIR%/}/phonemon-server"
 
 if ! command -v go >/dev/null 2>&1; then
   echo "Error: Install Go 1.26 or newer before running this script." >&2
@@ -27,10 +37,26 @@ else
   exit 1
 fi
 
-if [[ -L "$BIN_PATH" ]]; then
-  echo "Error: Target path must not be a symlink: $BIN_PATH" >&2
+check_bin_path() {
+  if [[ -L "$1" ]]; then
+    echo "Error: Target path must not be a symlink: $1." >&2
+    exit 1
+  fi
+  if [[ -d "$1" ]]; then
+    echo "Error: Target path must not be a directory: $1." >&2
+    exit 1
+  fi
+}
+
+if [[ -L "$INSTALL_DIR" ]]; then
+  echo "Error: Install directory must not be a symlink: $INSTALL_DIR." >&2
   exit 1
 fi
+if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
+  echo "Error: Install path exists and is not a directory: $INSTALL_DIR." >&2
+  exit 1
+fi
+check_bin_path "$BIN_PATH"
 
 echo "Running Go tests..."
 (
@@ -38,12 +64,21 @@ echo "Running Go tests..."
   go test ./...
 )
 
-mkdir -p "$INSTALL_DIR"
-TMP_BIN="$(mktemp "${INSTALL_DIR}/.phonemon-server.XXXXXX")"
+mkdir -p -- "$INSTALL_DIR"
+INSTALL_DIR="$(cd -- "$INSTALL_DIR" && pwd -P)"
+BIN_PATH="${INSTALL_DIR%/}/phonemon-server"
+check_bin_path "$BIN_PATH"
+
+TMP_BIN=""
 cleanup() {
   rm -f -- "${TMP_BIN:-}"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+TMP_BIN="$(mktemp "${INSTALL_DIR%/}/.phonemon-server.XXXXXX")"
 
 echo "Building PhoneMon server binary..."
 (

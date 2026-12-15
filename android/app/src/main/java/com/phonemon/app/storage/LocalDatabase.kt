@@ -15,7 +15,8 @@ import com.phonemon.app.core.PipSessionRecord
 class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
-        setWriteAheadLoggingEnabled(true)
+        // Enable WAL mode for concurrent reads. SQLite uses the default journal mode if WAL fails.
+        db.enableWriteAheadLogging()
     }
 
     override fun onCreate(db: SQLiteDatabase) {

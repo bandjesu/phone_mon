@@ -22,6 +22,7 @@ import com.phonemon.app.sync.SyncRunner
 import com.phonemon.app.sync.SyncScheduler
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : AppCompatActivity() {
     private lateinit var config: AppConfig
@@ -82,19 +83,19 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnUsageAccess).setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
-                "Usage Access settings screen is not available on this device."
+                "Cannot open Usage Access settings on this device."
             )
         }
         findViewById<Button>(R.id.btnNotificationAccess).setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
-                "Notification Access settings screen is not available on this device."
+                "Cannot open Notification Access settings on this device."
             )
         }
         findViewById<Button>(R.id.btnAccessibility).setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                "Accessibility settings screen is not available on this device."
+                "Cannot open Accessibility settings on this device."
             )
         }
         findViewById<Button>(R.id.btnBatteryOpt).setOnClickListener {
@@ -103,7 +104,7 @@ class MainActivity : AppCompatActivity() {
             }
             openSettings(
                 intent,
-                "Battery optimization settings screen is not available on this device."
+                "Cannot open battery optimization settings on this device."
             )
         }
 
@@ -137,7 +138,7 @@ class MainActivity : AppCompatActivity() {
             editDeviceId.setText(normalizedDeviceId)
             editReportInterval.setText(normalizedInterval.toString())
             SyncScheduler.ensureScheduled(this)
-            txtResult.text = "Settings saved."
+            txtResult.text = "Saved settings."
         }
 
         findViewById<Button>(R.id.btnImportP12).setOnClickListener {
@@ -212,7 +213,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        ioExecutor.shutdownNow()
+        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -220,7 +221,7 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {
-            // Some device builds omit specific Settings screens; report status instead of crashing.
+            // Some device builds omit specific Settings screens. Report the status instead of crashing.
             txtResult.text = fallbackMessage
         }
     }
@@ -260,27 +261,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun importP12(uri: Uri) {
-        val pass = editP12Password.text.toString()
+        val editable = editP12Password.text
+        val pass = if (editable != null) {
+            CharArray(editable.length).also { editable.getChars(0, editable.length, it, 0) }
+        } else {
+            CharArray(0)
+        }
         txtResult.text = "Importing client certificate..."
-        ioExecutor.execute {
-            val resultMessage = try {
-                val bytes = readBoundedUriBytes(uri)
-                certStore.saveClientCertificate(bytes, pass)
-                null
-            } catch (e: Exception) {
-                SyncProtocol.truncateStatus(
-                    "Cannot import client certificate: ${e.message ?: e.javaClass.simpleName}"
-                )
-            }
-            runIfActive {
-                if (resultMessage == null) {
-                    editP12Password.setText("")
-                    txtResult.text = "Client certificate imported."
-                } else {
-                    txtResult.text = resultMessage
+        try {
+            ioExecutor.execute {
+                val resultMessage = try {
+                    val bytes = readBoundedUriBytes(uri)
+                    certStore.saveClientCertificate(bytes, pass)
+                    null
+                } catch (e: Exception) {
+                    SyncProtocol.truncateStatus(
+                        "Cannot import client certificate: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                } finally {
+                    pass.fill('\u0000')
                 }
-                refreshStatus()
+                runIfActive {
+                    if (resultMessage == null) {
+                        editP12Password.setText("")
+                        txtResult.text = "Imported client certificate."
+                    } else {
+                        txtResult.text = resultMessage
+                    }
+                    refreshStatus()
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // Clear the copied password if the activity already started shutting down its executor.
+            pass.fill('\u0000')
         }
     }
 
@@ -290,7 +303,7 @@ class MainActivity : AppCompatActivity() {
             val resultMessage = try {
                 val bytes = readBoundedUriBytes(uri)
                 certStore.saveCustomCa(bytes)
-                "Custom CA certificate imported."
+                "Imported custom CA certificate."
             } catch (e: Exception) {
                 SyncProtocol.truncateStatus(
                     "Cannot import custom CA: ${e.message ?: e.javaClass.simpleName}"

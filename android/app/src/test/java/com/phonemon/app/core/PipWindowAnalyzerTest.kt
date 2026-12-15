@@ -224,4 +224,120 @@ class PipWindowAnalyzerTest {
         assertEquals(chunks[0].endMs, chunks[1].startMs)
         assertNotEquals(chunks[0].id, chunks[1].id)
     }
+
+    @Test
+    fun rejectsInvalidScreenDimensions() {
+        val windows = listOf(
+            PipWindowAnalyzer.WindowSnapshot(
+                packageName = "com.netflix.mediaclient",
+                windowType = PipWindowAnalyzer.TYPE_APPLICATION,
+                left = 500, top = 1600, right = 1040, bottom = 1920,
+                isInPictureInPictureMode = true
+            )
+        )
+        assertNull(PipWindowAnalyzer.detect(0, screenH, windows))
+        assertNull(PipWindowAnalyzer.detect(screenW, 0, windows))
+        assertNull(PipWindowAnalyzer.detect(-1080, screenH, windows))
+        assertNull(PipWindowAnalyzer.detect(screenW, -2400, windows))
+    }
+
+    @Test
+    fun ignoresNonApplicationWindows() {
+        val systemOverlayType = PipWindowAnalyzer.TYPE_APPLICATION + 1
+        val windows = listOf(
+            PipWindowAnalyzer.WindowSnapshot(
+                packageName = "com.whatsapp",
+                windowType = PipWindowAnalyzer.TYPE_APPLICATION,
+                left = 0, top = 0, right = 1080, bottom = 2400,
+                isInPictureInPictureMode = false
+            ),
+            PipWindowAnalyzer.WindowSnapshot(
+                packageName = "com.netflix.mediaclient",
+                windowType = systemOverlayType,
+                left = 500, top = 1600, right = 1040, bottom = 1920,
+                isInPictureInPictureMode = true
+            )
+        )
+        assertNull(PipWindowAnalyzer.detect(screenW, screenH, windows))
+    }
+
+    @Test
+    fun detectsExplicitPipWithEmptyUnderPackage() {
+        val windows = listOf(
+            PipWindowAnalyzer.WindowSnapshot(
+                packageName = "com.netflix.mediaclient",
+                windowType = PipWindowAnalyzer.TYPE_APPLICATION,
+                left = 500, top = 1600, right = 1040, bottom = 1920,
+                isInPictureInPictureMode = true
+            )
+        )
+        val state = PipWindowAnalyzer.detect(screenW, screenH, windows)
+        assertNotNull(state)
+        assertEquals("com.netflix.mediaclient", state!!.pipPackage)
+        assertEquals("", state.underPackage)
+
+        val tracker = PipSessionTracker { pkg -> if (pkg == "com.netflix.mediaclient") "Netflix" else "Unexpected" }
+        val t0 = 1_700_000_000_000L
+        tracker.onSnapshot(state, t0)
+        val records = tracker.flush(t0 + 15_000L)
+        assertEquals(1, records.size)
+        assertEquals("Netflix", records[0].pipAppLabel)
+        assertEquals("", records[0].underPackage)
+        assertEquals("", records[0].underAppLabel)
+    }
+
+    @Test
+    fun trackerHandlesDirectPipAToPipBTransition() {
+        val tracker = PipSessionTracker()
+        val t0 = 1_700_000_000_000L
+        val pipA = PipWindowAnalyzer.PipState("com.netflix.mediaclient", "com.whatsapp")
+        val pipB = PipWindowAnalyzer.PipState("com.google.android.youtube", "com.whatsapp")
+
+        assertTrue(tracker.onSnapshot(pipA, t0).isEmpty())
+
+        val onSwitch = tracker.onSnapshot(pipB, t0 + 45_000L)
+        assertEquals(1, onSwitch.size)
+        assertEquals("com.netflix.mediaclient", onSwitch[0].pipPackage)
+        assertEquals(t0, onSwitch[0].startMs)
+        assertEquals(t0 + 45_000L, onSwitch[0].endMs)
+
+        val onEnd = tracker.flush(t0 + 100_000L)
+        assertEquals(1, onEnd.size)
+        assertEquals("com.google.android.youtube", onEnd[0].pipPackage)
+        assertEquals(t0 + 45_000L, onEnd[0].startMs)
+        assertEquals(t0 + 100_000L, onEnd[0].endMs)
+    }
+
+    @Test
+    fun trackerDiscardsForwardWallClockJumpExceedingMaxSpan() {
+        val tracker = PipSessionTracker()
+        val t0 = 1_700_000_000_000L
+        val pipState = PipWindowAnalyzer.PipState("com.google.android.youtube", "com.whatsapp")
+        val jumpedMs = t0 + PipSessionTracker.MAX_SPAN_MS + 60_000L
+
+        tracker.onSnapshot(pipState, t0)
+        assertTrue(tracker.checkpoint(jumpedMs).isEmpty())
+
+        // Subsequent interval emits normally from the advanced timestamp.
+        val next = tracker.flush(jumpedMs + 30_000L)
+        assertEquals(1, next.size)
+        assertEquals(jumpedMs, next[0].startMs)
+        assertEquals(jumpedMs + 30_000L, next[0].endMs)
+    }
+
+    @Test
+    fun trackerCheckpointResetsStartOnBackwardWallClockJump() {
+        val tracker = PipSessionTracker()
+        val t0 = 1_700_000_000_000L
+        val pipState = PipWindowAnalyzer.PipState("com.google.android.youtube", "com.whatsapp")
+
+        tracker.onSnapshot(pipState, t0)
+        val earlierMs = t0 - hourMs
+        assertTrue(tracker.checkpoint(earlierMs).isEmpty())
+
+        val next = tracker.checkpoint(earlierMs + 20_000L)
+        assertEquals(1, next.size)
+        assertEquals(earlierMs, next[0].startMs)
+        assertEquals(earlierMs + 20_000L, next[0].endMs)
+    }
 }

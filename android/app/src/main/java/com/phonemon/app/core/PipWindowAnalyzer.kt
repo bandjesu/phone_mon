@@ -117,7 +117,12 @@ class PipSessionTracker(
     private var activeStartMs: Long = 0L
 
     fun onSnapshot(state: PipWindowAnalyzer.PipState?, nowMs: Long): List<PipSessionRecord> {
-        if (state == activeState) return emptyList()
+        if (state == activeState) {
+            if (state != null && nowMs < activeStartMs) {
+                activeStartMs = nowMs
+            }
+            return emptyList()
+        }
         val completed = flush(nowMs)
         if (state != null) {
             activeState = state
@@ -129,6 +134,10 @@ class PipSessionTracker(
     fun checkpoint(nowMs: Long): List<PipSessionRecord> {
         val current = activeState ?: return emptyList()
         val start = activeStartMs
+        if (nowMs < start) {
+            activeStartMs = nowMs
+            return emptyList()
+        }
         if (nowMs - start < MIN_DURATION_MS) return emptyList()
         val records = buildRecords(current, start, nowMs)
         activeStartMs = nowMs
@@ -148,7 +157,9 @@ class PipSessionTracker(
         startMs: Long,
         endMs: Long
     ): List<PipSessionRecord> {
-        if (endMs - startMs < MIN_DURATION_MS) return emptyList()
+        if (endMs <= startMs) return emptyList()
+        val durationMs = endMs - startMs
+        if (durationMs < MIN_DURATION_MS || durationMs > MAX_SPAN_MS) return emptyList()
         val pipLabel = labelResolver(state.pipPackage)
         val underLabel = if (state.underPackage.isBlank()) "" else labelResolver(state.underPackage)
         val out = mutableListOf<PipSessionRecord>()
@@ -177,6 +188,7 @@ class PipSessionTracker(
     }
 
     companion object {
+        const val MAX_SPAN_MS = UsageEventParser.MAX_SPAN_MS
         private const val MIN_DURATION_MS = 1_000L
         private const val MAX_SESSION_MS = 23 * 60 * 60 * 1000L
     }

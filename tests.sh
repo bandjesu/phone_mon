@@ -31,7 +31,10 @@ cleanup() {
   fi
   rm -rf -- "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 (
   cd -- "$ROOT_DIR/server"

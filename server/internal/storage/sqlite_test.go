@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -462,5 +463,420 @@ func TestOpenSQLiteMigratesLegacyDevicesTable(t *testing.T) {
 
 	if err := store.UpsertProfile(context.Background(), "sam", "Sam", 1700000000000); err != nil {
 		t.Fatalf("UpsertProfile after migration: %v", err)
+	}
+}
+
+func TestOpenSQLiteMigratesLegacyHeartbeatsTable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-hb.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	_, err = rawDB.Exec(`CREATE TABLE heartbeats (
+		device_id TEXT NOT NULL,
+		timestamp_ms INTEGER NOT NULL,
+		usage_access_granted INTEGER NOT NULL,
+		notification_access_granted INTEGER NOT NULL,
+		accessibility_enabled INTEGER NOT NULL,
+		battery_opt_ignored INTEGER NOT NULL,
+		app_version TEXT NOT NULL,
+		android_sdk INTEGER NOT NULL,
+		device_model TEXT NOT NULL,
+		PRIMARY KEY (device_id, timestamp_ms)
+	);`)
+	if err != nil {
+		t.Fatalf("create legacy heartbeats table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite migration failed: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close migrated store: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	const base int64 = 1700000000000
+	batch := sampleBatch("kid-legacy", "b-legacy", base)
+	batch.Heartbeat.ReportIntervalMinutes = 30
+	batch.Heartbeat.Source = "worker"
+	if inserted, err := store.SaveBatch(ctx, batch, "kid-legacy-cn", base+1000); err != nil || !inserted {
+		t.Fatalf("SaveBatch after heartbeats migration: inserted=%v err=%v", inserted, err)
+	}
+
+	hbs, _, err := store.QueryHealth(ctx, "kid-legacy", base, base+300000)
+	if err != nil {
+		t.Fatalf("QueryHealth after migration: %v", err)
+	}
+	if len(hbs) != 1 || hbs[0].ReportIntervalMinutes != 30 || hbs[0].Source != "worker" {
+		t.Fatalf("unexpected migrated heartbeat: %+v", hbs)
+	}
+}
+
+func TestOpenSQLiteEnforcesWALAndSHMPermissions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal-perms.db")
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+
+	// Write a batch so SQLite creates WAL and SHM sidecar files.
+	ctx := context.Background()
+	const base int64 = 1700000000000
+	if _, err := store.SaveBatch(ctx, sampleBatch("kid-wal", "b1", base), "kid-wal-cn", base+1000); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	// Loosen permissions on DB and any existing sidecar files, then reopen to verify tightening.
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(p, 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("chmod %s to 0644: %v", p, err)
+		}
+	}
+
+	reopened, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened store: %v", err)
+		}
+	}()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close initial store: %v", err)
+		}
+	}()
+
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) && p != dbPath {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("os.Stat(%s): %v", p, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file %s permissions = %04o, want 0600", p, perm)
+		}
+	}
+}
+
+func TestPairingLifecycleAndErrors(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Unknown device key returns ErrNotFound.
+	if _, err := store.GetDeviceKey(ctx, "kid-pair"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetDeviceKey before pairing = %v, want ErrNotFound", err)
+	}
+	if err := store.RevokeDevicePairing(ctx, "kid-pair"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RevokeDevicePairing before pairing = %v, want ErrNotFound", err)
+	}
+
+	// Expired token is rejected.
+	if err := store.CreatePairingToken(ctx, "tok-expired", "", base, base+1000); err != nil {
+		t.Fatalf("CreatePairingToken expired: %v", err)
+	}
+	err := store.CompletePairing(ctx, "tok-expired", "kid-pair", "Kid Pair", "cn-owner", []byte("spki-1"), "fp-1", true, `{"v":1}`, base+2000)
+	if !errors.Is(err, ErrInvalidPairingToken) {
+		t.Fatalf("CompletePairing expired = %v, want ErrInvalidPairingToken", err)
+	}
+
+	// Unknown token is rejected.
+	err = store.CompletePairing(ctx, "tok-missing", "kid-pair", "Kid Pair", "cn-owner", []byte("spki-1"), "fp-1", true, "", base+500)
+	if !errors.Is(err, ErrInvalidPairingToken) {
+		t.Fatalf("CompletePairing missing = %v, want ErrInvalidPairingToken", err)
+	}
+
+	// Restricted device_id mismatch is rejected without consuming the token.
+	if err := store.CreatePairingToken(ctx, "tok-restricted", "kid-pair", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken restricted: %v", err)
+	}
+	err = store.CompletePairing(ctx, "tok-restricted", "other-device", "Other", "cn-other", []byte("spki-1"), "fp-1", true, "", base+500)
+	if !errors.Is(err, ErrInvalidPairingToken) {
+		t.Fatalf("CompletePairing wrong device = %v, want ErrInvalidPairingToken", err)
+	}
+
+	// Pre-register kid-pair under cn-owner so owner mismatch can be verified.
+	if _, err := store.SaveBatch(ctx, sampleBatch("kid-pair", "pre-b1", base), "cn-owner", base+100); err != nil {
+		t.Fatalf("SaveBatch pre-register: %v", err)
+	}
+	err = store.CompletePairing(ctx, "tok-restricted", "kid-pair", "Kid Pair", "cn-attacker", []byte("spki-1"), "fp-1", true, "", base+600)
+	if !errors.Is(err, ErrDeviceOwnerMismatch) {
+		t.Fatalf("CompletePairing wrong cert CN = %v, want ErrDeviceOwnerMismatch", err)
+	}
+
+	// Happy path succeeds for the rightful owner and restricted device_id.
+	err = store.CompletePairing(ctx, "tok-restricted", "kid-pair", "Kid Pair", "cn-owner", []byte("spki-1"), "fp-1", true, `{"hw":true}`, base+700)
+	if err != nil {
+		t.Fatalf("CompletePairing happy path: %v", err)
+	}
+
+	// Reusing the consumed token fails.
+	err = store.CompletePairing(ctx, "tok-restricted", "kid-pair", "Kid Pair", "cn-owner", []byte("spki-2"), "fp-2", true, "", base+800)
+	if !errors.Is(err, ErrInvalidPairingToken) {
+		t.Fatalf("CompletePairing reused token = %v, want ErrInvalidPairingToken", err)
+	}
+
+	// Pairing an already-paired device with a fresh token returns ErrAlreadyPaired.
+	if err := store.CreatePairingToken(ctx, "tok-second", "kid-pair", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken second: %v", err)
+	}
+	err = store.CompletePairing(ctx, "tok-second", "kid-pair", "Kid Pair", "cn-owner", []byte("spki-2"), "fp-2", false, "", base+900)
+	if !errors.Is(err, ErrAlreadyPaired) {
+		t.Fatalf("CompletePairing already paired = %v, want ErrAlreadyPaired", err)
+	}
+
+	rec, err := store.GetDeviceKey(ctx, "kid-pair")
+	if err != nil {
+		t.Fatalf("GetDeviceKey: %v", err)
+	}
+	if rec.DeviceID != "kid-pair" || string(rec.PublicKeySPKI) != "spki-1" || rec.KeyFingerprint != "fp-1" || !rec.HardwareBacked || rec.AttestationJSON != `{"hw":true}` || rec.LastSeq != 0 {
+		t.Fatalf("unexpected DeviceKeyRecord: %+v", rec)
+	}
+
+	// Revoke pairing and confirm key is removed and re-pairing works.
+	if err := store.RevokeDevicePairing(ctx, "kid-pair"); err != nil {
+		t.Fatalf("RevokeDevicePairing: %v", err)
+	}
+	if _, err := store.GetDeviceKey(ctx, "kid-pair"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetDeviceKey after revoke = %v, want ErrNotFound", err)
+	}
+	err = store.CompletePairing(ctx, "tok-second", "kid-pair", "", "cn-owner", []byte("spki-2"), "fp-2", false, "", base+1000)
+	if err != nil {
+		t.Fatalf("CompletePairing after revoke: %v", err)
+	}
+}
+
+func TestSaveSignedBatchSequenceAndIdempotency(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Unpaired device returns ErrNotFound.
+	b0 := sampleBatch("kid-signed", "sb-0", base)
+	if inserted, err := store.SaveSignedBatch(ctx, b0, "cn-signed", base+100, 1); !errors.Is(err, ErrNotFound) || inserted {
+		t.Fatalf("SaveSignedBatch unpaired: inserted=%v err=%v, want ErrNotFound", inserted, err)
+	}
+
+	// Pair the device.
+	if err := store.CreatePairingToken(ctx, "tok-sign", "kid-signed", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-sign", "kid-signed", "Kid Signed", "cn-signed", []byte("spki"), "fp", true, "", base+200); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+
+	// Sequence 0 is rejected as replay.
+	if inserted, err := store.SaveSignedBatch(ctx, b0, "cn-signed", base+300, 0); !errors.Is(err, ErrSequenceReplay) || inserted {
+		t.Fatalf("SaveSignedBatch seq=0: inserted=%v err=%v, want ErrSequenceReplay", inserted, err)
+	}
+
+	// Valid sequence advancement succeeds.
+	b1 := sampleBatch("kid-signed", "sb-1", base)
+	if inserted, err := store.SaveSignedBatch(ctx, b1, "cn-signed", base+400, 5); err != nil || !inserted {
+		t.Fatalf("SaveSignedBatch seq=5: inserted=%v err=%v", inserted, err)
+	}
+
+	rec, err := store.GetDeviceKey(ctx, "kid-signed")
+	if err != nil {
+		t.Fatalf("GetDeviceKey: %v", err)
+	}
+	if rec.LastSeq != 5 {
+		t.Fatalf("LastSeq = %d, want 5", rec.LastSeq)
+	}
+
+	// Same or lower sequence is rejected.
+	b2 := sampleBatch("kid-signed", "sb-2", base+1000)
+	if inserted, err := store.SaveSignedBatch(ctx, b2, "cn-signed", base+500, 5); !errors.Is(err, ErrSequenceReplay) || inserted {
+		t.Fatalf("SaveSignedBatch replay seq=5: inserted=%v err=%v, want ErrSequenceReplay", inserted, err)
+	}
+	if inserted, err := store.SaveSignedBatch(ctx, b2, "cn-signed", base+500, 4); !errors.Is(err, ErrSequenceReplay) || inserted {
+		t.Fatalf("SaveSignedBatch rollback seq=4: inserted=%v err=%v, want ErrSequenceReplay", inserted, err)
+	}
+
+	// Duplicate batch_id with higher sequence returns inserted=false, err=nil.
+	if inserted, err := store.SaveSignedBatch(ctx, b1, "cn-signed", base+600, 6); err != nil || inserted {
+		t.Fatalf("SaveSignedBatch duplicate batch_id: inserted=%v err=%v, want inserted=false err=nil", inserted, err)
+	}
+}
+
+func TestTamperEventsRecordAndList(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	empty, err := store.ListTamperEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListTamperEvents empty: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty tamper events slice, got %#v", empty)
+	}
+
+	if err := store.RecordTamperEvent(ctx, "kid-1", "sig_invalid", "bad sig", base+1000); err != nil {
+		t.Fatalf("RecordTamperEvent 1: %v", err)
+	}
+	if err := store.RecordTamperEvent(ctx, "kid-2", "seq_replay", "seq=3", base+2000); err != nil {
+		t.Fatalf("RecordTamperEvent 2: %v", err)
+	}
+	if err := store.RecordTamperEvent(ctx, "kid-1", "clock_skew", "skew=900s", base+2000); err != nil {
+		t.Fatalf("RecordTamperEvent 3: %v", err)
+	}
+
+	// Limit <= 0 and > 500 default cleanly to 50 and return newest-first.
+	events, err := store.ListTamperEvents(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListTamperEvents limit=0: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(events))
+	}
+	if events[0].EventType != "clock_skew" || events[1].EventType != "seq_replay" || events[2].EventType != "sig_invalid" {
+		t.Fatalf("unexpected tamper event ordering: %+v", events)
+	}
+
+	limited, err := store.ListTamperEvents(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListTamperEvents limit=2: %v", err)
+	}
+	if len(limited) != 2 || limited[0].EventType != "clock_skew" || limited[1].EventType != "seq_replay" {
+		t.Fatalf("unexpected limited events: %+v", limited)
+	}
+}
+
+func TestRecordServerCheckinOwnershipAndResolution(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Nonexistent deviceID is ignored without inserting a check-in.
+	if err := store.RecordServerCheckin(ctx, "ghost-device", "ping", "cn-ghost", base+1000); err != nil {
+		t.Fatalf("RecordServerCheckin nonexistent device: %v", err)
+	}
+	_, checkins, err := store.QueryHealth(ctx, "ghost-device", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryHealth ghost: %v", err)
+	}
+	if len(checkins) != 0 {
+		t.Fatalf("expected 0 checkins for nonexistent device, got %+v", checkins)
+	}
+
+	// Unknown cert CN with empty deviceID and empty both are ignored cleanly.
+	if err := store.RecordServerCheckin(ctx, "", "ping", "cn-unknown", base+1000); err != nil {
+		t.Fatalf("RecordServerCheckin unknown cert CN: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "", "ping", "", base+1000); err != nil {
+		t.Fatalf("RecordServerCheckin empty identifiers: %v", err)
+	}
+
+	// Register a real device owned by cn-owner.
+	if _, err := store.SaveBatch(ctx, sampleBatch("kid-1", "b1", base), "cn-owner", base+100); err != nil {
+		t.Fatalf("SaveBatch kid-1: %v", err)
+	}
+
+	// Matching deviceID and cert CN records the check-in.
+	if err := store.RecordServerCheckin(ctx, "kid-1", "ping", "cn-owner", base+2000); err != nil {
+		t.Fatalf("RecordServerCheckin owner match: %v", err)
+	}
+
+	// Empty deviceID resolves via clientCertCN.
+	if err := store.RecordServerCheckin(ctx, "", "ping", "cn-owner", base+3000); err != nil {
+		t.Fatalf("RecordServerCheckin cert CN lookup: %v", err)
+	}
+
+	// Cross-device spoofing with a different cert CN returns ErrDeviceOwnerMismatch.
+	err = store.RecordServerCheckin(ctx, "kid-1", "ping", "cn-attacker", base+4000)
+	if !errors.Is(err, ErrDeviceOwnerMismatch) {
+		t.Fatalf("RecordServerCheckin wrong cert CN = %v, want ErrDeviceOwnerMismatch", err)
+	}
+
+	_, checkins, err = store.QueryHealth(ctx, "kid-1", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryHealth kid-1: %v", err)
+	}
+	// Expect 3 checkins (1 from SaveBatch and 2 valid pings). The spoofed ping must not exist.
+	if len(checkins) != 3 {
+		t.Fatalf("expected 3 checkins, got %d: %+v", len(checkins), checkins)
+	}
+	for _, ck := range checkins {
+		if ck.ClientCertCN == "cn-attacker" {
+			t.Fatalf("spoofed checkin was stored: %+v", ck)
+		}
+	}
+}
+
+func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	b1 := sampleBatch("kid-a", "hb-a", base)
+	b1.Heartbeat.TimestampMs = base + 5000
+	b2 := sampleBatch("kid-b", "hb-b", base)
+	b2.Heartbeat.TimestampMs = base + 15000
+
+	if _, err := store.SaveBatch(ctx, b1, "cn-a", base+6000); err != nil {
+		t.Fatalf("SaveBatch kid-a: %v", err)
+	}
+	if _, err := store.SaveBatch(ctx, b2, "cn-b", base+16000); err != nil {
+		t.Fatalf("SaveBatch kid-b: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "kid-a", "ping", "cn-a", base+7000); err != nil {
+		t.Fatalf("RecordServerCheckin kid-a: %v", err)
+	}
+
+	if err := store.UpsertProfile(ctx, "family", "Family", base); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "kid-a", "family"); err != nil {
+		t.Fatalf("AssignDeviceProfile kid-a: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "kid-b", "family"); err != nil {
+		t.Fatalf("AssignDeviceProfile kid-b: %v", err)
+	}
+
+	// Normal device health query.
+	hbs, checkins, err := store.QueryHealth(ctx, "kid-a", base, base+20000)
+	if err != nil {
+		t.Fatalf("QueryHealth: %v", err)
+	}
+	if len(hbs) != 1 || len(checkins) != 2 {
+		t.Fatalf("QueryHealth got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
+	}
+
+	// Normal profile health query aggregates both devices.
+	phbs, pcheckins, err := store.QueryProfileHealth(ctx, "family", base, base+20000)
+	if err != nil {
+		t.Fatalf("QueryProfileHealth: %v", err)
+	}
+	if len(phbs) != 2 || len(pcheckins) != 3 {
+		t.Fatalf("QueryProfileHealth got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
+	}
+
+	// Boundary clamping: startMs=0 and endMs=math.MaxInt64 must not overflow int64.
+	hbs, checkins, err = store.QueryHealth(ctx, "kid-a", 0, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("QueryHealth MaxInt64: %v", err)
+	}
+	if len(hbs) != 1 || len(checkins) != 2 {
+		t.Fatalf("QueryHealth MaxInt64 got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
+	}
+
+	phbs, pcheckins, err = store.QueryProfileHealth(ctx, "family", 0, math.MaxInt64)
+	if err != nil {
+		t.Fatalf("QueryProfileHealth MaxInt64: %v", err)
+	}
+	if len(phbs) != 2 || len(pcheckins) != 3 {
+		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
 	}
 }

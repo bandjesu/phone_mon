@@ -1,6 +1,7 @@
 package deviceauth
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -90,5 +91,93 @@ func TestParseECDSAP256RejectsWrongKeyTypes(t *testing.T) {
 	}
 	if _, err := ParseECDSAP256PublicKey(nil); err == nil {
 		t.Fatalf("expected empty key to be rejected")
+	}
+	if _, err := ParseECDSAP256PublicKey(make([]byte, 1025)); err == nil {
+		t.Fatalf("expected oversized key to be rejected")
+	}
+	if _, err := ParseECDSAP256PublicKey([]byte("not-der")); err == nil {
+		t.Fatalf("expected malformed DER key to be rejected")
+	}
+}
+
+func TestCanonicalPairPayload(t *testing.T) {
+	got := CanonicalPairPayload("kid-pixel", "AABBCC", 1700000000123, "DDEEFF")
+	want := []byte("pair-v1\nkid-pixel\naabbcc\n1700000000123\nddeeff")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("CanonicalPairPayload = %q, want %q", got, want)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256 key: %v", err)
+	}
+	digest := sha256.Sum256(got)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign pair payload: %v", err)
+	}
+	if !VerifySignature(&priv.PublicKey, got, sig) {
+		t.Fatalf("expected CanonicalPairPayload signature to verify")
+	}
+	mutated := CanonicalPairPayload("kid-pixel", "AABBCC", 1700000000124, "DDEEFF")
+	if VerifySignature(&priv.PublicKey, mutated, sig) {
+		t.Fatalf("expected mutated pair payload to fail verification")
+	}
+}
+
+func TestVerifySignatureEdgeCases(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256 key: %v", err)
+	}
+	otherPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate second P-256 key: %v", err)
+	}
+
+	payload := []byte("sample-payload")
+	digest := sha256.Sum256(payload)
+	validSig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign payload: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		pub     *ecdsa.PublicKey
+		payload []byte
+		sig     []byte
+		want    bool
+	}{
+		{name: "nil public key", pub: nil, payload: payload, sig: validSig, want: false},
+		{name: "nil signature", pub: &priv.PublicKey, payload: payload, sig: nil, want: false},
+		{name: "empty signature", pub: &priv.PublicKey, payload: payload, sig: []byte{}, want: false},
+		{name: "malformed signature", pub: &priv.PublicKey, payload: payload, sig: []byte{0x30, 0x00, 0xff}, want: false},
+		{name: "oversized signature", pub: &priv.PublicKey, payload: payload, sig: bytes.Repeat([]byte{0x01}, 257), want: false},
+		{name: "wrong public key", pub: &otherPriv.PublicKey, payload: payload, sig: validSig, want: false},
+		{name: "valid signature", pub: &priv.PublicKey, payload: payload, sig: validSig, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := VerifySignature(tc.pub, tc.payload, tc.sig); got != tc.want {
+				t.Fatalf("VerifySignature(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// Verify that large payloads hash cleanly and still reject mutations.
+	largePayload := bytes.Repeat([]byte("a"), 256*1024)
+	largeDigest := sha256.Sum256(largePayload)
+	largeSig, err := ecdsa.SignASN1(rand.Reader, priv, largeDigest[:])
+	if err != nil {
+		t.Fatalf("sign large payload: %v", err)
+	}
+	if !VerifySignature(&priv.PublicKey, largePayload, largeSig) {
+		t.Fatalf("expected large payload signature to verify")
+	}
+	largePayload[len(largePayload)-1] = 'b'
+	if VerifySignature(&priv.PublicKey, largePayload, largeSig) {
+		t.Fatalf("expected mutated large payload to fail verification")
 	}
 }
