@@ -55,6 +55,8 @@ type Store interface {
 	QueryProfileHealth(ctx context.Context, profileID string, startMs, endMs int64) (
 		[]model.Heartbeat, []model.ServerCheckin, error,
 	)
+	QueryHotspotSessions(ctx context.Context, deviceID string, startMs, endMs int64) ([]model.HotspotSession, error)
+	QueryProfileHotspotSessions(ctx context.Context, profileID string, startMs, endMs int64) ([]model.HotspotSession, error)
 	CreatePairingToken(ctx context.Context, tokenHash, restrictedDeviceID string, createdAtMs, expiresAtMs int64) error
 	CompletePairing(
 		ctx context.Context,
@@ -222,6 +224,16 @@ func initSchema(db *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_media_sessions_device_time
 			ON media_sessions(device_id, start_ms, end_ms);`,
+		`CREATE TABLE IF NOT EXISTS hotspot_sessions (
+			id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			source TEXT NOT NULL,
+			PRIMARY KEY (device_id, id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_hotspot_sessions_device_time
+			ON hotspot_sessions(device_id, start_ms, end_ms);`,
 		`CREATE TABLE IF NOT EXISTS heartbeats (
 			device_id TEXT NOT NULL,
 			timestamp_ms INTEGER NOT NULL,
@@ -491,6 +503,9 @@ func (s *SQLiteStore) saveBatchInternal(
 		return false, err
 	}
 	if err := insertMediaSessions(ctx, tx, batch.DeviceID, batch.MediaSessions); err != nil {
+		return false, err
+	}
+	if err := insertHotspotSessions(ctx, tx, batch.DeviceID, batch.HotspotSessions); err != nil {
 		return false, err
 	}
 
@@ -1690,6 +1705,104 @@ func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) (events [
 		return nil, fmt.Errorf("iterate tamper events: %w", err)
 	}
 	return events, nil
+}
+
+func insertHotspotSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessions []model.HotspotSession) (retErr error) {
+	if len(sessions) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR IGNORE INTO hotspot_sessions(id, device_id, start_ms, end_ms, source)
+		 VALUES (?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare hotspot session insert: %w", err)
+	}
+	defer func() {
+		if closeErr := stmt.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close hotspot session stmt: %w", closeErr)
+		}
+	}()
+
+	for _, h := range sessions {
+		if _, err := stmt.ExecContext(ctx, h.ID, deviceID, h.StartMs, h.EndMs, h.Source); err != nil {
+			return fmt.Errorf("insert hotspot session: %w", err)
+		}
+	}
+	return nil
+}
+
+// QueryHotspotSessions loads all hotspot sessions for deviceID overlapping [startMs, endMs).
+func (s *SQLiteStore) QueryHotspotSessions(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (hotspots []model.HotspotSession, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, start_ms, end_ms, source
+		 FROM hotspot_sessions
+		 WHERE device_id = ? AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query hotspot sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close hotspot session rows: %w", closeErr)
+		}
+	}()
+	return scanHotspots(rows)
+}
+
+// QueryProfileHotspotSessions loads hotspot sessions across all devices in profileID overlapping [startMs, endMs).
+func (s *SQLiteStore) QueryProfileHotspotSessions(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (hotspots []model.HotspotSession, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT h.id, h.start_ms, h.end_ms, h.source
+		 FROM hotspot_sessions h
+		 INNER JOIN devices d ON d.device_id = h.device_id
+		 WHERE d.profile_id = ? AND h.end_ms > ? AND h.start_ms < ?
+		 ORDER BY h.start_ms ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile hotspot sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile hotspot session rows: %w", closeErr)
+		}
+	}()
+	return scanHotspots(rows)
+}
+
+func scanHotspots(rows *sql.Rows) ([]model.HotspotSession, error) {
+	var out []model.HotspotSession
+	for rows.Next() {
+		var h model.HotspotSession
+		if err := rows.Scan(&h.ID, &h.StartMs, &h.EndMs, &h.Source); err != nil {
+			return nil, fmt.Errorf("scan hotspot session: %w", err)
+		}
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate hotspot sessions: %w", err)
+	}
+	return out, nil
 }
 
 func boolToInt(v bool) int {

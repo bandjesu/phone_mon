@@ -591,6 +591,73 @@ func TestQueuedHeartbeatsAndLiveCheckinsOnTimeline(t *testing.T) {
 	}
 }
 
+func TestHotspotSessionsIngestAndTimeline(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "hotspot-api.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(base + 10*minMs) },
+	})
+
+	batch := model.ReportBatch{
+		BatchID:     "hs-1",
+		DeviceID:    "kid-pixel",
+		DeviceLabel: "Kid Pixel",
+		SentAtMs:    base + 10*minMs,
+		HotspotSessions: []model.HotspotSession{
+			{ID: "h1", StartMs: base, EndMs: base + 5*minMs, Source: "notification"},
+			{ID: "h2", StartMs: base + 4*minMs, EndMs: base + 8*minMs, Source: "interface"},
+		},
+	}
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on hotspot report, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	tlReq := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=kid-pixel&start_ms=1700000000000&end_ms=1700000600000&bucket_minutes=5",
+		nil,
+	)
+	tlRec := httptest.NewRecorder()
+	h.ServeHTTP(tlRec, tlReq)
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on timeline, got %d: %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tl aggregate.TimelineSummary
+	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	// Union of [0..5m] and [4..8m] is 8 minutes.
+	if tl.TotalHotspotMs != 8*minMs || len(tl.HotspotSessions) != 2 {
+		t.Fatalf("unexpected hotspot summary: total=%d sessions=%+v", tl.TotalHotspotMs, tl.HotspotSessions)
+	}
+	if tl.Buckets[0].HotspotMs != 5*minMs || tl.Buckets[1].HotspotMs != 3*minMs {
+		t.Fatalf("unexpected hotspot buckets: b0=%d b1=%d", tl.Buckets[0].HotspotMs, tl.Buckets[1].HotspotMs)
+	}
+}
+
 func TestCSRFProtectionAndContentType(t *testing.T) {
 	store := openTestStore(t)
 	h := httpapi.NewHandler(httpapi.Config{

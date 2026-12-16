@@ -743,6 +743,7 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 			apps       []model.AppSession
 			pips       []model.PipSession
 			media      []model.MediaSession
+			hotspots   []model.HotspotSession
 			heartbeats []model.Heartbeat
 			checkins   []model.ServerCheckin
 		)
@@ -756,6 +757,11 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
 				return
 			}
+			hotspots, err = store.QueryProfileHotspotSessions(r.Context(), profileID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query hotspot sessions")
+				return
+			}
 			heartbeats, checkins, err = store.QueryProfileHealth(r.Context(), profileID, startMs, endMs)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
@@ -767,6 +773,11 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
 				return
 			}
+			hotspots, err = store.QueryHotspotSessions(r.Context(), deviceID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query hotspot sessions")
+				return
+			}
 			heartbeats, checkins, err = store.QueryHealth(r.Context(), deviceID, startMs, endMs)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
@@ -774,6 +785,7 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 			}
 		}
 		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, apps, pips, media)
+		aggregate.AttachHotspot(&summary, hotspots)
 		aggregate.AttachHealth(&summary, heartbeats, checkins)
 		writeJSON(w, http.StatusOK, summary)
 	}

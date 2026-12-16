@@ -19,15 +19,16 @@ var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
 // ReportBatch carries telemetry intervals and device health from one Android client.
 type ReportBatch struct {
-	BatchID       string         `json:"batch_id"`
-	DeviceID      string         `json:"device_id"`
-	DeviceLabel   string         `json:"device_label"`
-	SentAtMs      int64          `json:"sent_at_ms"`
-	AppSessions   []AppSession   `json:"app_sessions"`
-	PipSessions   []PipSession   `json:"pip_sessions"`
-	MediaSessions []MediaSession `json:"media_sessions"`
-	Heartbeat     *Heartbeat     `json:"heartbeat,omitempty"`
-	Heartbeats    []Heartbeat    `json:"heartbeats,omitempty"`
+	BatchID         string           `json:"batch_id"`
+	DeviceID        string           `json:"device_id"`
+	DeviceLabel     string           `json:"device_label"`
+	SentAtMs        int64            `json:"sent_at_ms"`
+	AppSessions     []AppSession     `json:"app_sessions"`
+	PipSessions     []PipSession     `json:"pip_sessions"`
+	MediaSessions   []MediaSession   `json:"media_sessions"`
+	HotspotSessions []HotspotSession `json:"hotspot_sessions,omitempty"`
+	Heartbeat       *Heartbeat       `json:"heartbeat,omitempty"`
+	Heartbeats      []Heartbeat      `json:"heartbeats,omitempty"`
 }
 
 // AppSession records one foreground app or screen-active interval.
@@ -61,6 +62,14 @@ type MediaSession struct {
 	EndMs       int64  `json:"end_ms"`
 	ScreenState string `json:"screen_state"` // "locked" or "screen_on"
 	AudioOutput string `json:"audio_output"` // "earphones_bt", "earphones_wired", "speaker", or "other"
+}
+
+// HotspotSession records one Wi-Fi hotspot active interval.
+type HotspotSession struct {
+	ID      string `json:"id"`
+	StartMs int64  `json:"start_ms"`
+	EndMs   int64  `json:"end_ms"`
+	Source  string `json:"source"` // "broadcast", "interface", or "notification"
 }
 
 // Heartbeat records local permission status and device metadata.
@@ -230,7 +239,7 @@ func (b *ReportBatch) Validate() error {
 	if b.SentAtMs <= 0 {
 		return errors.New("sent_at_ms must be positive")
 	}
-	total := len(b.AppSessions) + len(b.PipSessions) + len(b.MediaSessions)
+	total := len(b.AppSessions) + len(b.PipSessions) + len(b.MediaSessions) + len(b.HotspotSessions)
 	if total > MaxSessionsPerReport {
 		return fmt.Errorf("report contains %d sessions, which exceeds limit %d", total, MaxSessionsPerReport)
 	}
@@ -270,6 +279,16 @@ func (b *ReportBatch) Validate() error {
 		case "earphones_bt", "earphones_wired", "speaker", "other":
 		default:
 			return fmt.Errorf("media_sessions[%d]: audio_output is not valid", i)
+		}
+	}
+	for i, s := range b.HotspotSessions {
+		if err := validateInterval(s.ID, s.StartMs, s.EndMs); err != nil {
+			return fmt.Errorf("hotspot_sessions[%d]: %w", i, err)
+		}
+		switch s.Source {
+		case "broadcast", "interface", "notification":
+		default:
+			return fmt.Errorf("hotspot_sessions[%d]: source must be broadcast, interface, or notification", i)
 		}
 	}
 	if b.Heartbeat != nil {

@@ -33,6 +33,13 @@ data class MediaSessionRecord(
     val audioOutput: String // "earphones_bt", "earphones_wired", "speaker", or "other"
 )
 
+data class HotspotSessionRecord(
+    val id: String,
+    val startMs: Long,
+    val endMs: Long,
+    val source: String // "broadcast", "interface", or "notification"
+)
+
 data class HeartbeatRecord(
     val timestampMs: Long,
     val usageAccessGranted: Boolean,
@@ -67,7 +74,8 @@ data class ReportBatchPayload(
     val pipSessions: List<PipSessionRecord>,
     val mediaSessions: List<MediaSessionRecord>,
     val heartbeat: HeartbeatRecord?,
-    val heartbeats: List<HeartbeatRecord> = emptyList()
+    val heartbeats: List<HeartbeatRecord> = emptyList(),
+    val hotspotSessions: List<HotspotSessionRecord> = emptyList()
 ) {
     fun toJsonString(): String {
         val root = JSONObject()
@@ -120,6 +128,20 @@ data class ReportBatchPayload(
             )
         }
         root.put("media_sessions", mediaArr)
+
+        if (hotspotSessions.isNotEmpty()) {
+            val hotspotArr = JSONArray()
+            for (h in hotspotSessions) {
+                hotspotArr.put(
+                    JSONObject()
+                        .put("id", h.id)
+                        .put("start_ms", h.startMs)
+                        .put("end_ms", h.endMs)
+                        .put("source", h.source)
+                )
+            }
+            root.put("hotspot_sessions", hotspotArr)
+        }
 
         if (heartbeat != null) {
             root.put("heartbeat", heartbeat.toJsonObject())

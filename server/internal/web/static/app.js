@@ -556,6 +556,7 @@ function renderSummary(data) {
   document.getElementById('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
   document.getElementById('metricPip').textContent = fmtDuration(data.total_pip_ms);
   document.getElementById('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
+  document.getElementById('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
   document.getElementById('metricHealth').textContent =
     `${data.total_heartbeats || 0} / ${data.total_server_checkins || 0}`;
 
@@ -580,9 +581,10 @@ function renderSummary(data) {
     const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
     const pipPct = Math.min(100, ((b.pip_ms || 0) / bucketWidthMs) * 100);
     const screenPct = Math.min(100, (screenMs / bucketWidthMs) * 100);
+    const hotspotPct = Math.min(100, ((b.hotspot_ms || 0) / bucketWidthMs) * 100);
 
-    // Stack locked media on top of PiP on top of screen usage (capped at 100% height).
-    const totalPct = screenPct + pipPct + lockedPct;
+    // Stack hotspot, locked media, PiP, and screen usage (capped at 100% height).
+    const totalPct = screenPct + pipPct + lockedPct + hotspotPct;
     const scale = totalPct > 100 ? 100 / totalPct : 1;
 
     if (b.server_checkin_count > 0) {
@@ -590,6 +592,12 @@ function renderSummary(data) {
       dot.className = 'checkin-dot';
       dot.title = `${b.server_checkin_count} live server check-in(s)`;
       col.appendChild(dot);
+    }
+    if (hotspotPct > 0) {
+      const seg = document.createElement('div');
+      seg.className = 'bar-seg seg-hotspot';
+      seg.style.height = `${hotspotPct * scale}%`;
+      col.appendChild(seg);
     }
     if (lockedPct > 0) {
       const seg = document.createElement('div');
@@ -633,7 +641,8 @@ function renderSummary(data) {
         `Status: <strong>${statusText}</strong> | ` +
         `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}<br>` +
         `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
-        `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)}` +
+        `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)} | ` +
+        `Hotspot: ${fmtDuration(b.hotspot_ms)}` +
         (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
         (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
         (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
@@ -688,6 +697,13 @@ function renderSummary(data) {
     escapeHtml(r.kind),
     escapeHtml(r.desc),
     fmtDuration(r.end - r.start)
+  ]);
+
+  const hotspots = (data.hotspot_sessions || []).slice().sort((a, b) => b.start_ms - a.start_ms);
+  renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
+    `${fmtClock(h.start_ms)}-${fmtClock(h.end_ms)}`,
+    escapeHtml(h.source),
+    fmtDuration(h.end_ms - h.start_ms)
   ]);
 }
 

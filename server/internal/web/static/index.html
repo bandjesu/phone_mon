@@ -81,6 +81,10 @@
         <div class="metric" id="metricLocked">--</div>
       </div>
       <div class="card">
+        <h2>Hotspot</h2>
+        <div class="metric" id="metricHotspot">--</div>
+      </div>
+      <div class="card">
         <h2>Heartbeats / Check-ins</h2>
         <div class="metric" id="metricHealth">--</div>
       </div>
@@ -92,6 +96,7 @@
         <span><span class="dot seg-screen"></span>Screen / Foreground</span>
         <span><span class="dot seg-pip"></span>Picture-in-Picture</span>
         <span><span class="dot seg-locked"></span>Locked Media</span>
+        <span><span class="dot seg-hotspot"></span>Hotspot</span>
         <span><span class="dot status-alive"></span>Alive (No data = Idle)</span>
         <span><span class="dot status-degraded"></span>Permissions OFF</span>
         <span><span class="dot status-missing"></span>No Heartbeat / Disabled</span>
@@ -125,6 +130,11 @@
         <div id="sessionListWrap"></div>
       </section>
     </div>
+
+    <section class="card">
+      <h2>Wi-Fi Hotspot Sessions</h2>
+      <div id="hotspotTableWrap"></div>
+    </section>
   </main>
 
   <script src="/app.js" defer></script>

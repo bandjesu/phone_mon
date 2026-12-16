@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.phonemon.app.core.AppSessionRecord
 import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.HotspotSessionRecord
 import com.phonemon.app.core.MediaSessionRecord
 import com.phonemon.app.core.PipSessionRecord
 
@@ -63,6 +64,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             """.trimIndent()
         )
         createHeartbeatsTable(db)
+        createHotspotTable(db)
         createIndexes(db)
     }
 
@@ -74,6 +76,33 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             createHeartbeatsTable(db)
             createHeartbeatIndexes(db)
         }
+        if (oldVersion < 4) {
+            createHotspotTable(db)
+            createHotspotIndexes(db)
+        }
+    }
+
+    private fun createHotspotTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS hotspot_sessions (
+                id TEXT PRIMARY KEY,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createHotspotIndexes(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_hotspot_sessions_synced_start ON hotspot_sessions (synced, start_ms)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_hotspot_sessions_synced_end ON hotspot_sessions (synced, end_ms)"
+        )
     }
 
     private fun createHeartbeatsTable(db: SQLiteDatabase) {
@@ -122,6 +151,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             "CREATE INDEX IF NOT EXISTS idx_media_sessions_synced_end ON media_sessions (synced, end_ms)"
         )
         createHeartbeatIndexes(db)
+        createHotspotIndexes(db)
     }
 
     @Synchronized
@@ -333,11 +363,56 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
+    fun insertHotspotSessions(sessions: List<HotspotSessionRecord>) {
+        if (sessions.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (h in sessions) {
+                val cv = ContentValues().apply {
+                    put("id", h.id)
+                    put("start_ms", h.startMs)
+                    put("end_ms", h.endMs)
+                    put("source", h.source)
+                    put("synced", 0)
+                }
+                db.insertWithOnConflict("hotspot_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            pruneExcessUnsynced(db, "hotspot_sessions")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun getPendingHotspotSessions(limit: Int = 500): List<HotspotSessionRecord> {
+        val out = mutableListOf<HotspotSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    HotspotSessionRecord(
+                        id = c.getString(0),
+                        startMs = c.getLong(1),
+                        endMs = c.getLong(2),
+                        source = c.getString(3)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
     fun markSyncedAndPrune(
         appIds: List<String>,
         pipIds: List<String>,
         mediaIds: List<String>,
         heartbeatTimestamps: List<Long> = emptyList(),
+        hotspotIds: List<String> = emptyList(),
         retainAfterMs: Long
     ) {
         val db = writableDatabase
@@ -346,6 +421,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             markTableSynced(db, "app_sessions", appIds)
             markTableSynced(db, "pip_sessions", pipIds)
             markTableSynced(db, "media_sessions", mediaIds)
+            markTableSynced(db, "hotspot_sessions", hotspotIds)
             markHeartbeatsSynced(db, heartbeatTimestamps)
 
             // Delete synced rows older than retainAfterMs to bound local storage.
@@ -353,6 +429,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.delete("app_sessions", "synced = 1 AND end_ms < ?", args)
             db.delete("pip_sessions", "synced = 1 AND end_ms < ?", args)
             db.delete("media_sessions", "synced = 1 AND end_ms < ?", args)
+            db.delete("hotspot_sessions", "synced = 1 AND end_ms < ?", args)
             db.delete("heartbeats", "synced = 1 AND timestamp_ms < ?", args)
             db.setTransactionSuccessful()
         } finally {
@@ -363,7 +440,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     @Synchronized
     fun pendingCount(): Int {
         var total = 0
-        for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "heartbeats")) {
+        for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions", "heartbeats")) {
             readableDatabase.rawQuery("SELECT COUNT(*) FROM $table WHERE synced = 0", null).use { c ->
                 if (c.moveToFirst()) total += c.getInt(0)
             }
@@ -439,7 +516,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "phonemon_local.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         private const val UPDATE_CHUNK_SIZE = 500
         private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
     }

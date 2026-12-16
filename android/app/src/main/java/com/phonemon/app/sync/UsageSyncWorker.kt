@@ -93,6 +93,7 @@ object SyncRunner {
     private const val APP_BATCH_LIMIT = 500
     private const val PIP_BATCH_LIMIT = 250
     private const val MEDIA_BATCH_LIMIT = 250
+    private const val HOTSPOT_BATCH_LIMIT = 250
     private const val HEARTBEAT_BATCH_LIMIT = 500
     private const val MAX_PAGES_PER_RUN = 20
 
@@ -408,16 +409,18 @@ object SyncRunner {
             var totalApps = 0
             var totalPips = 0
             var totalMedia = 0
+            var totalHotspots = 0
             var totalHeartbeats = 0
 
             for (page in 0 until MAX_PAGES_PER_RUN) {
                 val pendingApps = db.getPendingAppSessions(APP_BATCH_LIMIT)
                 val pendingPips = db.getPendingPipSessions(PIP_BATCH_LIMIT)
                 val pendingMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT)
+                val pendingHotspots = db.getPendingHotspotSessions(HOTSPOT_BATCH_LIMIT)
                 val pendingHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT)
 
                 if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
-                    pendingMedia.isEmpty() && pendingHeartbeats.isEmpty()
+                    pendingMedia.isEmpty() && pendingHotspots.isEmpty() && pendingHeartbeats.isEmpty()
                 ) {
                     break
                 }
@@ -431,7 +434,8 @@ object SyncRunner {
                     pipSessions = pendingPips,
                     mediaSessions = pendingMedia,
                     heartbeat = pendingHeartbeats.lastOrNull(),
-                    heartbeats = pendingHeartbeats
+                    heartbeats = pendingHeartbeats,
+                    hotspotSessions = pendingHotspots
                 )
 
                 val jsonBytes = batch.toJsonString().toByteArray(Charsets.UTF_8)
@@ -458,17 +462,20 @@ object SyncRunner {
                     pipIds = pendingPips.map { it.id },
                     mediaIds = pendingMedia.map { it.id },
                     heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
+                    hotspotIds = pendingHotspots.map { it.id },
                     retainAfterMs = nowMs - SEVEN_DAYS_MS
                 )
 
                 totalApps += pendingApps.size
                 totalPips += pendingPips.size
                 totalMedia += pendingMedia.size
+                totalHotspots += pendingHotspots.size
                 totalHeartbeats += pendingHeartbeats.size
 
                 if (pendingApps.size < APP_BATCH_LIMIT &&
                     pendingPips.size < PIP_BATCH_LIMIT &&
                     pendingMedia.size < MEDIA_BATCH_LIMIT &&
+                    pendingHotspots.size < HOTSPOT_BATCH_LIMIT &&
                     pendingHeartbeats.size < HEARTBEAT_BATCH_LIMIT
                 ) {
                     break
@@ -477,7 +484,7 @@ object SyncRunner {
 
             config.lastSyncMs = nowMs
             val msg = SyncProtocol.truncateStatus(
-                "Synced $totalApps app, $totalPips PiP, $totalMedia media, and $totalHeartbeats heartbeats."
+                "Synced $totalApps app, $totalPips PiP, $totalMedia media, $totalHotspots hotspot, and $totalHeartbeats heartbeats."
             )
             config.lastSyncStatus = msg
             Outcome(true, msg, SyncOutcomeKind.SUCCESS)

@@ -16,9 +16,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.phonemon.app.PhoneMonApp
+import com.phonemon.app.core.HotspotSessionRecord
+import com.phonemon.app.core.HotspotTracker
 import com.phonemon.app.core.MediaSessionRecord
 import com.phonemon.app.core.MediaSessionTracker
 import java.util.concurrent.ExecutionException
@@ -32,6 +35,7 @@ import java.util.concurrent.RejectedExecutionException
 class MediaMonitorService : NotificationListenerService() {
     private val trackerLock = Any()
     private lateinit var tracker: MediaSessionTracker
+    private val hotspotTracker = HotspotTracker()
     private val dbExecutor = Executors.newSingleThreadExecutor()
     private var mediaSessionManager: MediaSessionManager? = null
     private var audioManager: AudioManager? = null
@@ -44,6 +48,16 @@ class MediaMonitorService : NotificationListenerService() {
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == HotspotDetector.ACTION_WIFI_AP_STATE_CHANGED) {
+                val state = intent.getIntExtra(HotspotDetector.EXTRA_WIFI_AP_STATE, -1)
+                val enabled = state == HotspotDetector.WIFI_AP_STATE_ENABLED
+                val completedHotspot = synchronized(trackerLock) {
+                    hotspotTracker.onStateChanged(enabled, "broadcast", System.currentTimeMillis())
+                }
+                persistHotspotAsync(completedHotspot)
+                return
+            }
             val completed = synchronized(trackerLock) {
                 if (!::tracker.isInitialized) return
                 tracker.onScreenStateChanged(isDeviceLocked(), System.currentTimeMillis())
@@ -79,8 +93,20 @@ class MediaMonitorService : NotificationListenerService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(HotspotDetector.ACTION_WIFI_AP_STATE_CHANGED)
         }
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val initialHotspot = HotspotDetector.probe(this)
+        if (initialHotspot.enabled) {
+            synchronized(trackerLock) {
+                hotspotTracker.onStateChanged(
+                    enabled = true,
+                    source = initialHotspot.source,
+                    nowMs = System.currentTimeMillis()
+                )
+            }
+        }
 
         mediaSessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         val component = ComponentName(this, MediaMonitorService::class.java)
@@ -91,6 +117,37 @@ class MediaMonitorService : NotificationListenerService() {
             // The user revoked notification access. The heartbeat reports this permission as disabled.
         }
         activeInstance = this
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null || !isSystemHotspotNotification(sbn)) return
+        val completed = synchronized(trackerLock) {
+            hotspotTracker.onStateChanged(true, "notification", System.currentTimeMillis())
+        }
+        persistHotspotAsync(completed)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn == null || !isSystemHotspotNotification(sbn)) return
+        val snap = HotspotDetector.probe(this)
+        if (!snap.enabled) {
+            val completed = synchronized(trackerLock) {
+                hotspotTracker.onStateChanged(false, "notification", System.currentTimeMillis())
+            }
+            persistHotspotAsync(completed)
+        }
+    }
+
+    private fun isSystemHotspotNotification(sbn: StatusBarNotification): Boolean {
+        val pkg = sbn.packageName ?: return false
+        if (pkg != "android" && pkg != "com.android.systemui" && pkg != "com.android.settings") {
+            return false
+        }
+        val extras = sbn.notification?.extras ?: return false
+        val title = extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty().lowercase()
+        val text = extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString().orEmpty().lowercase()
+        return title.contains("hotspot") || title.contains("tethering") ||
+            text.contains("hotspot") || text.contains("tethering")
     }
 
     override fun onListenerDisconnected() {
@@ -157,28 +214,52 @@ class MediaMonitorService : NotificationListenerService() {
     }
 
     private fun checkpointNow() {
+        val nowMs = System.currentTimeMillis()
         val completed = synchronized(trackerLock) {
-            if (!::tracker.isInitialized) return
-            tracker.flushOpenSessions(System.currentTimeMillis())
+            if (!::tracker.isInitialized) emptyList() else tracker.flushOpenSessions(nowMs)
         }
-        if (completed.isEmpty()) return
+        val completedHotspots = synchronized(trackerLock) {
+            val probe = HotspotDetector.probe(this)
+            val fromProbe = hotspotTracker.onStateChanged(probe.enabled, probe.source, nowMs)
+            fromProbe + hotspotTracker.checkpoint(nowMs)
+        }
+        if (completed.isEmpty() && completedHotspots.isEmpty()) return
         val app = application as PhoneMonApp
         try {
             dbExecutor.submit {
-                app.database.insertMediaSessions(completed)
+                if (completed.isNotEmpty()) app.database.insertMediaSessions(completed)
+                if (completedHotspots.isNotEmpty()) app.database.insertHotspotSessions(completedHotspots)
             }.get()
         } catch (_: RejectedExecutionException) {
             // Write directly because the tracker already advanced its start timestamp before shutdown.
             try {
-                app.database.insertMediaSessions(completed)
+                if (completed.isNotEmpty()) app.database.insertMediaSessions(completed)
+                if (completedHotspots.isNotEmpty()) app.database.insertHotspotSessions(completedHotspots)
             } catch (e: Exception) {
-                Log.e(TAG, "Cannot write checkpointed media sessions during shutdown.", e)
+                Log.e(TAG, "Cannot write checkpointed media or hotspot sessions during shutdown.", e)
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (e: ExecutionException) {
             // Log database write failures because the tracker already advanced its state.
-            Log.e(TAG, "Cannot write checkpointed media sessions.", e)
+            Log.e(TAG, "Cannot write checkpointed media or hotspot sessions.", e)
+        }
+    }
+
+    private fun persistHotspotAsync(records: List<HotspotSessionRecord>) {
+        if (records.isEmpty()) return
+        val app = application as PhoneMonApp
+        try {
+            dbExecutor.execute {
+                try {
+                    app.database.insertHotspotSessions(records)
+                } catch (e: Exception) {
+                    // Log database write failures so background errors remain visible.
+                    Log.e(TAG, "Cannot write hotspot sessions.", e)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // The executor already stopped during service shutdown.
         }
     }
 
@@ -214,14 +295,19 @@ class MediaMonitorService : NotificationListenerService() {
             ctrl.unregisterCallback(cb)
         }
         controllers.clear()
+        val nowMs = System.currentTimeMillis()
         val stopped = synchronized(trackerLock) {
             if (!::tracker.isInitialized) {
                 emptyList()
             } else {
-                tracker.stopAll(System.currentTimeMillis())
+                tracker.stopAll(nowMs)
             }
         }
+        val stoppedHotspots = synchronized(trackerLock) {
+            hotspotTracker.stop(nowMs)
+        }
         persistAsync(stopped)
+        persistHotspotAsync(stoppedHotspots)
     }
 
     companion object {

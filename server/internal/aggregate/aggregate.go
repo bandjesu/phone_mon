@@ -27,6 +27,7 @@ type Bucket struct {
 	ForegroundMs        int64            `json:"foreground_ms"`
 	PipMs               int64            `json:"pip_ms"`
 	LockedMediaMs       int64            `json:"locked_media_ms"`
+	HotspotMs           int64            `json:"hotspot_ms"`
 	Status              string           `json:"status,omitempty"` // "alive", "degraded", or "missing"
 	HeartbeatCount      int              `json:"heartbeat_count"`
 	ServerCheckinCount  int              `json:"server_checkin_count"`
@@ -62,24 +63,26 @@ type LockedMediaTotal struct {
 
 // TimelineSummary contains bucketed usage data, health status, and totals for a time range.
 type TimelineSummary struct {
-	WindowStartMs       int64                `json:"window_start_ms"`
-	WindowEndMs         int64                `json:"window_end_ms"`
-	BucketMinutes       int                  `json:"bucket_minutes"`
-	TotalScreenOnMs     int64                `json:"total_screen_on_ms"`
-	TotalForegroundMs   int64                `json:"total_foreground_ms"`
-	TotalPipMs          int64                `json:"total_pip_ms"`
-	TotalLockedMediaMs  int64                `json:"total_locked_media_ms"`
-	TotalHeartbeats     int                  `json:"total_heartbeats"`
-	TotalServerCheckins int                  `json:"total_server_checkins"`
-	AliveBuckets        int                  `json:"alive_buckets"`
-	DegradedBuckets     int                  `json:"degraded_buckets"`
-	MissingBuckets      int                  `json:"missing_buckets"`
-	Buckets             []Bucket             `json:"buckets"`
-	AppTotals           []AppTotal           `json:"app_totals"`
-	PipTotals           []PipPairTotal       `json:"pip_totals"`
-	LockedMediaTotals   []LockedMediaTotal   `json:"locked_media_totals"`
-	PipSessions         []model.PipSession   `json:"pip_sessions"`
-	LockedSessions      []model.MediaSession `json:"locked_media_sessions"`
+	WindowStartMs       int64                  `json:"window_start_ms"`
+	WindowEndMs         int64                  `json:"window_end_ms"`
+	BucketMinutes       int                    `json:"bucket_minutes"`
+	TotalScreenOnMs     int64                  `json:"total_screen_on_ms"`
+	TotalForegroundMs   int64                  `json:"total_foreground_ms"`
+	TotalPipMs          int64                  `json:"total_pip_ms"`
+	TotalLockedMediaMs  int64                  `json:"total_locked_media_ms"`
+	TotalHotspotMs      int64                  `json:"total_hotspot_ms"`
+	TotalHeartbeats     int                    `json:"total_heartbeats"`
+	TotalServerCheckins int                    `json:"total_server_checkins"`
+	AliveBuckets        int                    `json:"alive_buckets"`
+	DegradedBuckets     int                    `json:"degraded_buckets"`
+	MissingBuckets      int                    `json:"missing_buckets"`
+	Buckets             []Bucket               `json:"buckets"`
+	AppTotals           []AppTotal             `json:"app_totals"`
+	PipTotals           []PipPairTotal         `json:"pip_totals"`
+	LockedMediaTotals   []LockedMediaTotal     `json:"locked_media_totals"`
+	PipSessions         []model.PipSession     `json:"pip_sessions"`
+	LockedSessions      []model.MediaSession   `json:"locked_media_sessions"`
+	HotspotSessions     []model.HotspotSession `json:"hotspot_sessions"`
 }
 
 // BuildTimeline splits raw sessions into fixed-width buckets and computes totals.
@@ -378,6 +381,7 @@ func BuildTimeline(
 		LockedMediaTotals:  lockedTotals,
 		PipSessions:        clippedPip,
 		LockedSessions:     clippedLocked,
+		HotspotSessions:    []model.HotspotSession{},
 	}
 }
 
@@ -392,6 +396,7 @@ func emptySummary(windowStartMs, windowEndMs int64, bucketMinutes int) TimelineS
 		LockedMediaTotals: []LockedMediaTotal{},
 		PipSessions:       []model.PipSession{},
 		LockedSessions:    []model.MediaSession{},
+		HotspotSessions:   []model.HotspotSession{},
 	}
 }
 
@@ -610,4 +615,45 @@ func disabledPermissions(hb model.Heartbeat) []string {
 		out = append(out, "battery_opt")
 	}
 	return out
+}
+
+// AttachHotspot distributes merged hotspot sessions across timeline buckets and computes total hotspot duration.
+func AttachHotspot(summary *TimelineSummary, hotspotSessions []model.HotspotSession) {
+	if summary == nil {
+		return
+	}
+	if summary.HotspotSessions == nil {
+		summary.HotspotSessions = []model.HotspotSession{}
+	}
+	if len(summary.Buckets) == 0 || len(hotspotSessions) == 0 {
+		return
+	}
+
+	bucketMs := int64(summary.BucketMinutes) * msPerMinute
+	if bucketMs <= 0 {
+		bucketMs = 5 * msPerMinute
+	}
+
+	var intervals []interval
+	clipped := make([]model.HotspotSession, 0, len(hotspotSessions))
+	for _, s := range hotspotSessions {
+		cStart, cEnd, ok := clip(s.StartMs, s.EndMs, summary.WindowStartMs, summary.WindowEndMs)
+		if !ok {
+			continue
+		}
+		intervals = append(intervals, interval{start: cStart, end: cEnd})
+		cp := s
+		cp.StartMs = cStart
+		cp.EndMs = cEnd
+		clipped = append(clipped, cp)
+	}
+
+	merged := mergeIntervals(intervals)
+	summary.TotalHotspotMs = unionDuration(merged)
+	summary.HotspotSessions = clipped
+	for _, iv := range merged {
+		distribute(summary.Buckets, summary.WindowStartMs, bucketMs, iv.start, iv.end, func(b *Bucket, overlap int64) {
+			b.HotspotMs += overlap
+		})
+	}
 }
