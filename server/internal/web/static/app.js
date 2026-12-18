@@ -38,7 +38,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl } = H;
+const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -46,6 +46,7 @@ let tamperError = '';
 let directoryReqId = 0;
 let timelineAbort = null;
 let autoRefreshTimer = null;
+let pendingPeriodNav = null;
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
 const MIN_AUTO_REFRESH_MIN = 5;
 const MAX_AUTO_REFRESH_MIN = 480;
@@ -867,7 +868,112 @@ function renderSummary(data) {
     const firstBucket = buckets[0];
     const lastBucket = buckets[buckets.length - 1];
     const multiDay = Boolean(firstBucket && lastBucket && (lastBucket.end_ms - firstBucket.start_ms) > 26 * 60 * 60 * 1000);
-    buckets.forEach((b) => {
+    const barCols = [];
+    let selectedIdx = -1;
+    const selectBucket = (idx) => {
+        const b = buckets[idx];
+        if (!b)
+            return;
+        if (selectedIdx >= 0 && barCols[selectedIdx]) {
+            barCols[selectedIdx]?.classList.remove('selected');
+        }
+        selectedIdx = idx;
+        barCols[idx]?.classList.add('selected');
+        const nowMs = Date.now();
+        const isFuture = b.start_ms > nowMs;
+        const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
+        const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
+        const navHtml = `<div class="period-nav">` +
+            `<button type="button" data-period-nav="prev" aria-label="Previous period" title="Previous period">&lt;</button>` +
+            `<button type="button" data-period-nav="next" aria-label="Next period" title="Next period"${canGoNext ? '' : ' disabled'}>&gt;</button>` +
+            `</div>`;
+        if (isFuture && isEmptyFutureBucket(b, nowMs)) {
+            detail.innerHTML =
+                `<div class="detail-header">` +
+                    navHtml +
+                    `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
+                    `<span class="pill future">Future period</span>` +
+                    `</div>` +
+                    `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
+        }
+        else {
+            const appList = Object.entries(b.apps ?? {})
+                .sort((a, c) => c[1] - a[1])
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const pipList = Object.entries(b.pip_apps ?? {})
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const lockedList = Object.entries(b.locked_apps ?? {})
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
+            const tamperList = (b.tamper_events ?? [])
+                .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
+                .join(', ');
+            const statusPillCls = st === 'alive' ? 'ok' : st === 'degraded' ? 'warn' : 'stale';
+            const statusText = st === 'alive' ? 'Alive (all permissions OK)' :
+                st === 'degraded' ? `Permissions OFF (${disabledList})` :
+                    'No heartbeat (offline, force-stopped, or uninstalled)';
+            detail.innerHTML =
+                `<div class="detail-header">` +
+                    navHtml +
+                    `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
+                    `<span class="pill ${statusPillCls}">${statusText}</span>` +
+                    (isFuture ? '<span class="pill warn">Future timestamp / clock skew</span>' : '') +
+                    (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
+                    `<span class="detail-counts">` +
+                    `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
+                    `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
+                    `</span>` +
+                    `</div>` +
+                    `<div class="detail-metrics-grid">` +
+                    `<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
+                    `<div class="detail-stat"><div class="detail-stat-label">Foreground</div><div class="detail-stat-val">${fmtDuration(b.foreground_ms)}</div></div>` +
+                    `<div class="detail-stat"><div class="detail-stat-label">PiP</div><div class="detail-stat-val">${fmtDuration(b.pip_ms)}</div></div>` +
+                    `<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
+                    `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
+                    `</div>` +
+                    (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
+                    (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
+                    (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
+                    (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '');
+        }
+        const prevPeriodBtn = detail.querySelector('button[data-period-nav="prev"]');
+        const nextPeriodBtn = detail.querySelector('button[data-period-nav="next"]');
+        if (prevPeriodBtn) {
+            prevPeriodBtn.addEventListener('click', () => {
+                if (idx > 0) {
+                    selectBucket(idx - 1);
+                    return;
+                }
+                const prevDay = shiftLocalISO(dateInput.value, -1);
+                if (!prevDay)
+                    return;
+                dateInput.value = prevDay;
+                syncDayNavButtons();
+                pendingPeriodNav = { mode: 'prev', boundaryMs: b.start_ms };
+                void loadTimeline();
+            });
+        }
+        if (nextPeriodBtn) {
+            nextPeriodBtn.addEventListener('click', () => {
+                if (!canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), Date.now())) {
+                    nextPeriodBtn.disabled = true;
+                    return;
+                }
+                if (idx + 1 < buckets.length) {
+                    selectBucket(idx + 1);
+                    return;
+                }
+                const nextDay = shiftLocalISO(dateInput.value, 1);
+                if (!nextDay || nextDay > todayLocalISO())
+                    return;
+                dateInput.value = nextDay;
+                syncDayNavButtons();
+                pendingPeriodNav = { mode: 'next', boundaryMs: b.end_ms };
+                void loadTimeline();
+            });
+        }
+    };
+    buckets.forEach((b, idx) => {
         const col = document.createElement('div');
         col.className = 'bar-col';
         col.setAttribute('tabindex', '0');
@@ -931,54 +1037,7 @@ function renderSummary(data) {
         statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? 'future' : st}`;
         col.appendChild(statusStrip);
         const showDetail = () => {
-            const nowMs = Date.now();
-            const isFuture = b.start_ms > nowMs;
-            if (isFuture && isEmptyFutureBucket(b, nowMs)) {
-                detail.innerHTML =
-                    `<div class="detail-header">` +
-                        `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
-                        `<span class="pill future">Future period</span>` +
-                        `</div>` +
-                        `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
-                return;
-            }
-            const appList = Object.entries(b.apps ?? {})
-                .sort((a, c) => c[1] - a[1])
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-            const pipList = Object.entries(b.pip_apps ?? {})
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-            const lockedList = Object.entries(b.locked_apps ?? {})
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-            const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
-            const tamperList = (b.tamper_events ?? [])
-                .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
-                .join(', ');
-            const statusPillCls = st === 'alive' ? 'ok' : st === 'degraded' ? 'warn' : 'stale';
-            const statusText = st === 'alive' ? 'Alive (all permissions OK)' :
-                st === 'degraded' ? `Permissions OFF (${disabledList})` :
-                    'No heartbeat (offline, force-stopped, or uninstalled)';
-            detail.innerHTML =
-                `<div class="detail-header">` +
-                    `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
-                    `<span class="pill ${statusPillCls}">${statusText}</span>` +
-                    (isFuture ? '<span class="pill warn">Future timestamp / clock skew</span>' : '') +
-                    (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
-                    `<span class="detail-counts">` +
-                    `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
-                    `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
-                    `</span>` +
-                    `</div>` +
-                    `<div class="detail-metrics-grid">` +
-                    `<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
-                    `<div class="detail-stat"><div class="detail-stat-label">Foreground</div><div class="detail-stat-val">${fmtDuration(b.foreground_ms)}</div></div>` +
-                    `<div class="detail-stat"><div class="detail-stat-label">PiP</div><div class="detail-stat-val">${fmtDuration(b.pip_ms)}</div></div>` +
-                    `<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
-                    `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
-                    `</div>` +
-                    (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
-                    (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
-                    (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
-                    (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '');
+            selectBucket(idx);
         };
         col.addEventListener('mouseenter', showDetail);
         col.addEventListener('click', showDetail);
@@ -989,8 +1048,17 @@ function renderSummary(data) {
                 showDetail();
             }
         });
+        barCols.push(col);
         timeline.appendChild(col);
     });
+    if (pendingPeriodNav) {
+        const target = pendingPeriodNav;
+        pendingPeriodNav = null;
+        const targetIdx = findContiguousBucketIndex(buckets, target);
+        if (targetIdx >= 0) {
+            selectBucket(targetIdx);
+        }
+    }
     renderAxisLabels(axis, buckets, multiDay);
     renderAppTotalsTable('appTableWrap', data.app_totals);
     renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
@@ -1152,10 +1220,12 @@ else {
     scheduleAutoRefresh(DEFAULT_AUTO_REFRESH_MIN);
 }
 deviceSelect.addEventListener('change', () => {
+    pendingPeriodNav = null;
     writePref(PREF_SELECTED_TARGET, deviceSelect.value);
     void loadTimeline();
 });
 prevDayBtn.addEventListener('click', () => {
+    pendingPeriodNav = null;
     const prev = shiftLocalISO(dateInput.value, -1);
     if (!prev)
         return;
@@ -1164,6 +1234,7 @@ prevDayBtn.addEventListener('click', () => {
     void loadTimeline();
 });
 nextDayBtn.addEventListener('click', () => {
+    pendingPeriodNav = null;
     const next = shiftLocalISO(dateInput.value, 1);
     const today = todayLocalISO();
     if (!next || next > today)
@@ -1173,14 +1244,17 @@ nextDayBtn.addEventListener('click', () => {
     void loadTimeline();
 });
 dateInput.addEventListener('change', () => {
+    pendingPeriodNav = null;
     syncDayNavButtons();
     void loadTimeline();
 });
 rangeSelect.addEventListener('change', () => {
+    pendingPeriodNav = null;
     writePref(PREF_RANGE_DAYS, rangeSelect.value);
     void loadTimeline();
 });
 bucketSelect.addEventListener('change', () => {
+    pendingPeriodNav = null;
     writePref(PREF_BUCKET_MINUTES, bucketSelect.value);
     void loadTimeline();
 });

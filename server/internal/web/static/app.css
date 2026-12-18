@@ -428,6 +428,12 @@ main {
   outline-offset: -1px;
 }
 
+.bar-col.selected {
+  background: rgba(59, 130, 246, 0.16);
+  outline: 1px solid var(--color-screen);
+  outline-offset: -1px;
+}
+
 .bar-seg {
   width: 100%;
   min-height: 0;
@@ -530,6 +536,19 @@ main {
   font-size: 0.98rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.period-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.period-nav button {
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  font-size: 0.84rem;
 }
 
 .detail-counts {

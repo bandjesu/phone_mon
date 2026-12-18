@@ -252,6 +252,31 @@
         }
         return parsed;
     }
+    function canStepForwardPeriod(buckets, currentIndex, currentDateISO, todayISO, nowMs = Date.now()) {
+        if (currentIndex < 0 || currentIndex >= buckets.length) {
+            return false;
+        }
+        if (currentIndex + 1 < buckets.length) {
+            const next = buckets[currentIndex + 1];
+            return Boolean(next && next.start_ms <= nowMs);
+        }
+        const current = buckets[currentIndex];
+        if (!current || current.end_ms > nowMs) {
+            return false;
+        }
+        return Boolean(currentDateISO && todayISO && currentDateISO < todayISO);
+    }
+    function findContiguousBucketIndex(buckets, target) {
+        if (buckets.length === 0) {
+            return -1;
+        }
+        if (target.mode === 'prev') {
+            const exactIdx = buckets.findIndex((b) => b.end_ms === target.boundaryMs);
+            return exactIdx >= 0 ? exactIdx : buckets.length - 1;
+        }
+        const exactIdx = buckets.findIndex((b) => b.start_ms === target.boundaryMs);
+        return exactIdx >= 0 ? exactIdx : 0;
+    }
     function shouldPersistPairIngestUrl(rawUrl, defaultUrl) {
         const cleaned = rawUrl.trim().replace(/\/+$/, '');
         const cleanedDefault = defaultUrl.trim().replace(/\/+$/, '');
@@ -265,6 +290,8 @@
         formatLastSeenText,
         aggregateProfileFreshness,
         isEmptyFutureBucket,
+        canStepForwardPeriod,
+        findContiguousBucketIndex,
         escapeHtml,
         fmtDuration,
         fmtMinutes,

@@ -42,6 +42,16 @@ interface FutureBucketCheckInput {
   locked_apps?: Readonly<Record<string, number>>;
 }
 
+interface BucketWindow {
+  start_ms: number;
+  end_ms: number;
+}
+
+interface PeriodNavTarget {
+  mode: 'prev' | 'next';
+  boundaryMs: number;
+}
+
 interface PhoneMonHelpersModule {
   classifyReportFreshness(lastSeenMs: number, reportIntervalMin: number, nowMs?: number): ReportFreshness;
   formatLastSeenText(lastSeenMs: number, nowMs?: number): string;
@@ -50,6 +60,14 @@ interface PhoneMonHelpersModule {
     nowMs?: number
   ): ProfileFreshnessSummary;
   isEmptyFutureBucket(bucket: FutureBucketCheckInput, nowMs?: number): boolean;
+  canStepForwardPeriod(
+    buckets: readonly BucketWindow[],
+    currentIndex: number,
+    currentDateISO: string,
+    todayISO: string,
+    nowMs?: number
+  ): boolean;
+  findContiguousBucketIndex(buckets: readonly BucketWindow[], target: PeriodNavTarget): number;
   escapeHtml(str: string | number | null | undefined): string;
   fmtDuration(ms: number | undefined): string;
   fmtMinutes(totalMin: number): string;
@@ -327,6 +345,39 @@ interface Window {
     return parsed;
   }
 
+  function canStepForwardPeriod(
+    buckets: readonly BucketWindow[],
+    currentIndex: number,
+    currentDateISO: string,
+    todayISO: string,
+    nowMs = Date.now()
+  ): boolean {
+    if (currentIndex < 0 || currentIndex >= buckets.length) {
+      return false;
+    }
+    if (currentIndex + 1 < buckets.length) {
+      const next = buckets[currentIndex + 1];
+      return Boolean(next && next.start_ms <= nowMs);
+    }
+    const current = buckets[currentIndex];
+    if (!current || current.end_ms > nowMs) {
+      return false;
+    }
+    return Boolean(currentDateISO && todayISO && currentDateISO < todayISO);
+  }
+
+  function findContiguousBucketIndex(buckets: readonly BucketWindow[], target: PeriodNavTarget): number {
+    if (buckets.length === 0) {
+      return -1;
+    }
+    if (target.mode === 'prev') {
+      const exactIdx = buckets.findIndex((b) => b.end_ms === target.boundaryMs);
+      return exactIdx >= 0 ? exactIdx : buckets.length - 1;
+    }
+    const exactIdx = buckets.findIndex((b) => b.start_ms === target.boundaryMs);
+    return exactIdx >= 0 ? exactIdx : 0;
+  }
+
   function shouldPersistPairIngestUrl(rawUrl: string, defaultUrl: string): string | null {
     const cleaned = rawUrl.trim().replace(/\/+$/, '');
     const cleanedDefault = defaultUrl.trim().replace(/\/+$/, '');
@@ -341,6 +392,8 @@ interface Window {
     formatLastSeenText,
     aggregateProfileFreshness,
     isEmptyFutureBucket,
+    canStepForwardPeriod,
+    findContiguousBucketIndex,
     escapeHtml,
     fmtDuration,
     fmtMinutes,

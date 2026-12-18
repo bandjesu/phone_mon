@@ -240,6 +240,52 @@ test('shouldPersistPairIngestUrl clears default or empty URLs and normalizes cus
   );
 });
 
+test('canStepForwardPeriod blocks stepping into future periods and future days', () => {
+  const step = 15 * 60_000;
+  const now = 1_700_000_000_000;
+  const buckets = [
+    { start_ms: now - 2 * step, end_ms: now - step },
+    { start_ms: now - step, end_ms: now + 10_000 },
+    { start_ms: now + 10_000, end_ms: now + step + 10_000 }
+  ];
+  // Can step from past bucket into current in-progress bucket.
+  assert.equal(H.canStepForwardPeriod(buckets, 0, '2026-06-15', '2026-06-15', now), true);
+  // Cannot step from current bucket into a future-starting bucket.
+  assert.equal(H.canStepForwardPeriod(buckets, 1, '2026-06-15', '2026-06-15', now), false);
+  // Cannot step past the last bucket when on today.
+  assert.equal(H.canStepForwardPeriod(buckets, 2, '2026-06-15', '2026-06-15', now), false);
+
+  const pastBuckets = [
+    { start_ms: now - 4 * step, end_ms: now - 3 * step },
+    { start_ms: now - 3 * step, end_ms: now - 2 * step }
+  ];
+  // Can step past the last bucket on a past day (crosses into next day).
+  assert.equal(H.canStepForwardPeriod(pastBuckets, 1, '2026-06-14', '2026-06-15', now), true);
+  // Cannot step past the last bucket when already on today even if bucket ended.
+  assert.equal(H.canStepForwardPeriod(pastBuckets, 1, '2026-06-15', '2026-06-15', now), false);
+  // Out-of-range indices return false.
+  assert.equal(H.canStepForwardPeriod(pastBuckets, -1, '2026-06-14', '2026-06-15', now), false);
+  assert.equal(H.canStepForwardPeriod(pastBuckets, 5, '2026-06-14', '2026-06-15', now), false);
+});
+
+test('findContiguousBucketIndex selects exact prior or next period across day rollovers', () => {
+  const buckets = [
+    { start_ms: 1000, end_ms: 2000 },
+    { start_ms: 2000, end_ms: 3000 },
+    { start_ms: 3000, end_ms: 4000 }
+  ];
+  // 1-day backward rollover matches the last bucket of the prior day.
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'prev', boundaryMs: 4000 }), 2);
+  // 7-day backward rollover matches the exact contiguous bucket.
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'prev', boundaryMs: 3000 }), 1);
+  // Missing exact match falls back to last bucket for prev and first bucket for next.
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'prev', boundaryMs: 9999 }), 2);
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'next', boundaryMs: 1000 }), 0);
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'next', boundaryMs: 2000 }), 1);
+  assert.equal(H.findContiguousBucketIndex(buckets, { mode: 'next', boundaryMs: 9999 }), 0);
+  assert.equal(H.findContiguousBucketIndex([], { mode: 'prev', boundaryMs: 1000 }), -1);
+});
+
 test('PhoneMonQR.renderSvg handles Version 1, Version 12 boundary, overflow, and ariaLabel escaping', () => {
   const v1Svg = QR.renderSvg('hello', 200);
   assert.match(v1Svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 29 29" width="200" height="200" role="img" aria-label="Device pairing QR code" class="qr-svg">/);
