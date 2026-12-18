@@ -88,6 +88,17 @@ body {
   align-items: center;
 }
 
+.date-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.date-nav button {
+  padding: 0 10px;
+  min-width: 34px;
+}
+
 select,
 input,
 button {

@@ -21,13 +21,22 @@
     </div>
     <div class="controls">
       <select id="deviceSelect" aria-label="Profile or Device"></select>
-      <input type="date" id="dateInput" aria-label="Date">
+      <div class="date-nav">
+        <button id="prevDayBtn" type="button" aria-label="Previous day" title="Previous day">&lt;</button>
+        <input type="date" id="dateInput" aria-label="Date">
+        <button id="nextDayBtn" type="button" aria-label="Next day" title="Next day">&gt;</button>
+      </div>
+      <select id="rangeSelect" aria-label="Date range">
+        <option value="1" selected>1 day</option>
+        <option value="7">7 days</option>
+      </select>
       <select id="bucketSelect" aria-label="Resolution">
         <option value="5">5-minute blocks</option>
         <option value="15">15-minute blocks</option>
         <option value="60">Hourly blocks</option>
       </select>
       <select id="autoRefreshSelect" aria-label="Auto-refresh interval">
+        <option value="0">Auto: Never</option>
         <option value="5">Auto: 5 min</option>
         <option value="10">Auto: 10 min</option>
         <option value="15" selected>Auto: 15 min</option>

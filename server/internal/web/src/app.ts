@@ -189,7 +189,10 @@ function requireElement<T extends HTMLElement>(id: string): T {
 }
 
 const deviceSelect = requireElement<HTMLSelectElement>('deviceSelect');
+const prevDayBtn = requireElement<HTMLButtonElement>('prevDayBtn');
 const dateInput = requireElement<HTMLInputElement>('dateInput');
+const nextDayBtn = requireElement<HTMLButtonElement>('nextDayBtn');
+const rangeSelect = requireElement<HTMLSelectElement>('rangeSelect');
 const bucketSelect = requireElement<HTMLSelectElement>('bucketSelect');
 const autoRefreshSelect = document.getElementById('autoRefreshSelect') as HTMLSelectElement | null;
 const refreshBtn = requireElement<HTMLButtonElement>('refreshBtn');
@@ -216,6 +219,30 @@ let autoRefreshTimer: number | null = null;
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
 const MIN_AUTO_REFRESH_MIN = 5;
 const DEFAULT_AUTO_REFRESH_MIN = 15;
+const PREF_AUTO_REFRESH_MIN = 'phonemon_auto_refresh_min';
+const PREF_BUCKET_MINUTES = 'phonemon_bucket_minutes';
+const PREF_RANGE_DAYS = 'phonemon_range_days';
+const PREF_SELECTED_TARGET = 'phonemon_selected_target';
+const PREF_PAIR_INGEST_URL = 'phonemon_pair_ingest_url';
+const PREF_PAIR_INTERVAL_MIN = 'phonemon_pair_interval_min';
+const PREF_PAIR_WIFI_ONLY = 'phonemon_pair_wifi_only';
+
+function readPref(key: string): string {
+  try {
+    return (localStorage.getItem(key) ?? '').trim();
+  } catch {
+    // Ignore storage errors in restricted browsers.
+    return '';
+  }
+}
+
+function writePref(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors in restricted browsers.
+  }
+}
 
 function pad(n: number): string {
   return String(n).padStart(2, '0');
@@ -263,6 +290,31 @@ function fmtClock(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function fmtShortDate(ms: number): string {
+  const d = new Date(ms);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function fmtDateTime(ms: number, includeDate: boolean): string {
+  return includeDate ? `${fmtShortDate(ms)} ${fmtClock(ms)}` : fmtClock(ms);
+}
+
+function shiftLocalISO(isoDate: string, deltaDays: number): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+    return null;
+  }
+  const parts = isoDate.split('-').map(Number);
+  const d = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays, 0, 0, 0, 0);
+  if (!Number.isFinite(d.getTime())) {
+    return null;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function syncDayNavButtons(): void {
+  nextDayBtn.disabled = dateInput.value >= todayLocalISO();
+}
+
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   '&': '&amp;',
   '<': '&lt;',
@@ -290,20 +342,21 @@ function syncErrorBanner(): void {
   errorBanner.hidden = true;
 }
 
-function parseLocalDayRange(value: string): DayRange | null {
+function parseLocalDayRange(value: string, rangeDays: number): DayRange | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return null;
   }
+  const days = rangeDays === 7 ? 7 : 1;
   const parts = value.split('-').map(Number);
-  const startDate = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+  const endDayStart = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
   if (
-    startDate.getFullYear() !== parts[0] ||
-    startDate.getMonth() !== parts[1] - 1 ||
-    startDate.getDate() !== parts[2]
+    endDayStart.getFullYear() !== parts[0] ||
+    endDayStart.getMonth() !== parts[1] - 1 ||
+    endDayStart.getDate() !== parts[2]
   ) {
     return null;
   }
-  const start = startDate.getTime();
+  const start = new Date(parts[0], parts[1] - 1, parts[2] - (days - 1), 0, 0, 0, 0).getTime();
   const end = new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).getTime();
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
     return null;
@@ -360,7 +413,7 @@ async function loadDirectory(): Promise<void> {
     profilesCache = profData.profiles ?? [];
     tamperCache = tamperData.events ?? [];
 
-    const prev = deviceSelect.value;
+    const prev = deviceSelect.value || readPref(PREF_SELECTED_TARGET);
     deviceSelect.innerHTML = '';
 
     const validValues = new Set<string>();
@@ -906,7 +959,8 @@ async function loadTimeline(): Promise<void> {
   }
   renderHealthForSelection(sel);
 
-  const range = parseLocalDayRange(dateInput.value);
+  const rangeDays = parseInt(rangeSelect.value, 10) === 7 ? 7 : 1;
+  const range = parseLocalDayRange(dateInput.value, rangeDays);
   if (!range) {
     showError('Select a valid date to load timeline data.');
     return;
@@ -941,19 +995,20 @@ async function loadTimeline(): Promise<void> {
   }
 }
 
-function renderAxisLabels(axis: HTMLElement, buckets: readonly TimelineBucket[]): void {
+function renderAxisLabels(axis: HTMLElement, buckets: readonly TimelineBucket[], multiDay: boolean): void {
   axis.innerHTML = '';
   if (buckets.length === 0) {
     return;
   }
-  const ticks = Math.min(8, buckets.length);
+  const ticks = Math.min(multiDay ? 7 : 8, buckets.length);
   for (let i = 0; i <= ticks; i++) {
     const span = document.createElement('span');
     if (i === ticks) {
-      span.textContent = fmtClock(buckets[buckets.length - 1].end_ms);
+      const endMs = buckets[buckets.length - 1].end_ms;
+      span.textContent = multiDay ? fmtShortDate(endMs - 1) : fmtClock(endMs);
     } else {
       const idx = Math.floor((i * buckets.length) / ticks);
-      span.textContent = fmtClock(buckets[idx].start_ms);
+      span.textContent = multiDay ? fmtShortDate(buckets[idx].start_ms) : fmtClock(buckets[idx].start_ms);
     }
     axis.appendChild(span);
   }
@@ -1000,6 +1055,7 @@ function renderSummary(data: TimelineSummary): void {
 
   const buckets = data.buckets ?? [];
   const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
+  const multiDay = buckets.length > 0 && (buckets[buckets.length - 1].end_ms - buckets[0].start_ms) > 26 * 60 * 60 * 1000;
 
   buckets.forEach((b) => {
     const col = document.createElement('div');
@@ -1087,7 +1143,7 @@ function renderSummary(data: TimelineSummary): void {
 
       detail.innerHTML =
         `<div class="detail-header">` +
-        `<span class="detail-time">${fmtClock(b.start_ms)} – ${fmtClock(b.end_ms)}</span>` +
+        `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
         `<span class="pill ${statusPillCls}">${statusText}</span>` +
         (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
         `<span class="detail-counts">` +
@@ -1119,7 +1175,7 @@ function renderSummary(data: TimelineSummary): void {
     timeline.appendChild(col);
   });
 
-  renderAxisLabels(axis, buckets);
+  renderAxisLabels(axis, buckets, multiDay);
 
   renderAppTotalsTable('appTableWrap', data.app_totals);
   renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
@@ -1153,7 +1209,7 @@ function renderSummary(data: TimelineSummary): void {
   ].sort((a, b) => b.start - a.start).slice(0, 30);
 
   renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
-    `${fmtClock(r.start)}-${fmtClock(r.end)}`,
+    `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
     escapeHtml(r.kind),
     escapeHtml(r.desc),
     fmtDuration(r.end - r.start)
@@ -1161,7 +1217,7 @@ function renderSummary(data: TimelineSummary): void {
 
   const hotspots = (data.hotspot_sessions ?? []).slice().sort((a, b) => b.start_ms - a.start_ms);
   renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
-    `${fmtClock(h.start_ms)}-${fmtClock(h.end_ms)}`,
+    `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
     escapeHtml(h.source),
     fmtDuration(h.end_ms - h.start_ms)
   ]);
@@ -1211,48 +1267,84 @@ async function refreshDashboard(): Promise<void> {
 }
 
 function scheduleAutoRefresh(rawMinutes: number): void {
-  const minutes = Number.isFinite(rawMinutes) && rawMinutes >= MIN_AUTO_REFRESH_MIN
-    ? Math.floor(rawMinutes)
-    : DEFAULT_AUTO_REFRESH_MIN;
+  let minutes: number;
+  if (rawMinutes === 0) {
+    minutes = 0;
+  } else if (Number.isFinite(rawMinutes) && rawMinutes >= MIN_AUTO_REFRESH_MIN) {
+    minutes = Math.floor(rawMinutes);
+  } else {
+    minutes = DEFAULT_AUTO_REFRESH_MIN;
+  }
   if (autoRefreshSelect) {
     autoRefreshSelect.value = String(minutes);
   }
-  try {
-    localStorage.setItem('phonemon_auto_refresh_min', String(minutes));
-  } catch {
-    // Ignore storage errors in restricted browsers.
-  }
+  writePref(PREF_AUTO_REFRESH_MIN, String(minutes));
   if (autoRefreshTimer !== null) {
     window.clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
   }
-  autoRefreshTimer = window.setInterval(() => {
-    void refreshDashboard();
-  }, minutes * 60 * 1000);
+  if (minutes > 0) {
+    autoRefreshTimer = window.setInterval(() => {
+      void refreshDashboard();
+    }, minutes * 60 * 1000);
+  }
 }
 
 dateInput.value = todayLocalISO();
+syncDayNavButtons();
+
+// Restore saved dashboard preferences from localStorage.
+const savedRange = readPref(PREF_RANGE_DAYS);
+if (savedRange === '1' || savedRange === '7') {
+  rangeSelect.value = savedRange;
+}
+const savedBucket = readPref(PREF_BUCKET_MINUTES);
+if (savedBucket && Array.from(bucketSelect.options).some((o) => o.value === savedBucket)) {
+  bucketSelect.value = savedBucket;
+}
+
 if (pairIngestUrlInput) {
-  let savedUrl = '';
-  try {
-    savedUrl = (localStorage.getItem('phonemon_pair_ingest_url') ?? '').trim();
-  } catch {
-    // Ignore storage errors in restricted browsers.
-  }
+  const savedUrl = readPref(PREF_PAIR_INGEST_URL);
   if (savedUrl) {
     pairIngestUrlInput.value = savedUrl;
   } else if (window.location.host) {
     pairIngestUrlInput.value = `https://${window.location.host}/ingest/v1`;
   }
+  pairIngestUrlInput.addEventListener('change', () => {
+    const cleaned = pairIngestUrlInput.value.trim().replace(/\/+$/, '');
+    if (cleaned) writePref(PREF_PAIR_INGEST_URL, cleaned);
+  });
 }
+if (pairIntervalInput) {
+  const savedPairInterval = parseInt(readPref(PREF_PAIR_INTERVAL_MIN), 10);
+  if (Number.isFinite(savedPairInterval) && savedPairInterval >= 15 && savedPairInterval <= 1440) {
+    pairIntervalInput.value = String(savedPairInterval);
+  }
+  pairIntervalInput.addEventListener('change', () => {
+    const val = parseInt(pairIntervalInput.value, 10);
+    if (Number.isFinite(val) && val >= 15 && val <= 1440) {
+      writePref(PREF_PAIR_INTERVAL_MIN, String(val));
+    }
+  });
+}
+if (pairWifiOnlyInput) {
+  const savedWifi = readPref(PREF_PAIR_WIFI_ONLY);
+  if (savedWifi === '0' || savedWifi === '1') {
+    pairWifiOnlyInput.checked = savedWifi === '1';
+  }
+  pairWifiOnlyInput.addEventListener('change', () => {
+    writePref(PREF_PAIR_WIFI_ONLY, pairWifiOnlyInput.checked ? '1' : '0');
+  });
+}
+
 if (autoRefreshSelect) {
   let initialMin = DEFAULT_AUTO_REFRESH_MIN;
-  try {
-    const savedMin = parseInt(localStorage.getItem('phonemon_auto_refresh_min') ?? '', 10);
-    if (Number.isFinite(savedMin) && savedMin >= MIN_AUTO_REFRESH_MIN) {
+  const savedMinRaw = readPref(PREF_AUTO_REFRESH_MIN);
+  if (savedMinRaw !== '') {
+    const savedMin = parseInt(savedMinRaw, 10);
+    if (savedMin === 0 || (Number.isFinite(savedMin) && savedMin >= MIN_AUTO_REFRESH_MIN)) {
       initialMin = savedMin;
     }
-  } catch {
-    // Ignore storage errors in restricted browsers.
   }
   scheduleAutoRefresh(initialMin);
   autoRefreshSelect.addEventListener('change', () => {
@@ -1262,12 +1354,34 @@ if (autoRefreshSelect) {
   scheduleAutoRefresh(DEFAULT_AUTO_REFRESH_MIN);
 }
 deviceSelect.addEventListener('change', () => {
+  writePref(PREF_SELECTED_TARGET, deviceSelect.value);
+  void loadTimeline();
+});
+prevDayBtn.addEventListener('click', () => {
+  const prev = shiftLocalISO(dateInput.value, -1);
+  if (!prev) return;
+  dateInput.value = prev;
+  syncDayNavButtons();
+  void loadTimeline();
+});
+nextDayBtn.addEventListener('click', () => {
+  const next = shiftLocalISO(dateInput.value, 1);
+  const today = todayLocalISO();
+  if (!next || next > today) return;
+  dateInput.value = next;
+  syncDayNavButtons();
   void loadTimeline();
 });
 dateInput.addEventListener('change', () => {
+  syncDayNavButtons();
+  void loadTimeline();
+});
+rangeSelect.addEventListener('change', () => {
+  writePref(PREF_RANGE_DAYS, rangeSelect.value);
   void loadTimeline();
 });
 bucketSelect.addEventListener('change', () => {
+  writePref(PREF_BUCKET_MINUTES, bucketSelect.value);
   void loadTimeline();
 });
 saveProfileBtn.addEventListener('click', () => {
