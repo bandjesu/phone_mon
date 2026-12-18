@@ -176,7 +176,7 @@ The app uses `applicationId` `com.neoautomata.phonemon.app` and targets API 35 w
 
 1. Delete `kid-phone-1.p12` from the Downloads folder after import.
 
-1. On the LAN dashboard, open **Device Pairing (QR Code) and Security Alerts**.
+1. On the LAN dashboard, click the settings gear icon in the upper right and open **Device Pairing (QR Code)**.
 
    1. Enter **Public Ingest URL (encoded in QR)**.
    1. Optionally enter **Optional Device ID** and **Optional Device Name**.

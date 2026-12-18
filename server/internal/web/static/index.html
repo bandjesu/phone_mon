@@ -20,38 +20,47 @@
       </div>
     </div>
     <div class="controls">
-      <select id="deviceSelect" aria-label="Profile or Device"></select>
-      <div class="date-nav">
-        <button id="prevDayBtn" type="button" aria-label="Previous day" title="Previous day">&lt;</button>
-        <input type="date" id="dateInput" aria-label="Date">
-        <button id="nextDayBtn" type="button" aria-label="Next day" title="Next day">&gt;</button>
+      <div class="controls-group" id="dashboardControls">
+        <select id="deviceSelect" aria-label="Profile or Device"></select>
+        <div class="date-nav">
+          <button id="prevDayBtn" type="button" aria-label="Previous day" title="Previous day">&lt;</button>
+          <input type="date" id="dateInput" aria-label="Date">
+          <button id="nextDayBtn" type="button" aria-label="Next day" title="Next day">&gt;</button>
+        </div>
+        <select id="rangeSelect" aria-label="Date range">
+          <option value="1" selected>1 day</option>
+          <option value="7">7 days</option>
+        </select>
+        <select id="bucketSelect" aria-label="Resolution">
+          <option value="5">5-minute blocks</option>
+          <option value="15">15-minute blocks</option>
+          <option value="60">Hourly blocks</option>
+        </select>
+        <select id="autoRefreshSelect" aria-label="Auto-refresh interval">
+          <option value="0">Auto: Never</option>
+          <option value="5">Auto: 5 min</option>
+          <option value="10">Auto: 10 min</option>
+          <option value="15" selected>Auto: 15 min</option>
+          <option value="30">Auto: 30 min</option>
+          <option value="60">Auto: 1 hour</option>
+          <option value="120">Auto: 2 hours</option>
+          <option value="240">Auto: 4 hours</option>
+          <option value="480">Auto: 8 hours</option>
+        </select>
+        <button id="refreshBtn" type="button" class="btn-primary">Refresh</button>
       </div>
-      <select id="rangeSelect" aria-label="Date range">
-        <option value="1" selected>1 day</option>
-        <option value="7">7 days</option>
-      </select>
-      <select id="bucketSelect" aria-label="Resolution">
-        <option value="5">5-minute blocks</option>
-        <option value="15">15-minute blocks</option>
-        <option value="60">Hourly blocks</option>
-      </select>
-      <select id="autoRefreshSelect" aria-label="Auto-refresh interval">
-        <option value="0">Auto: Never</option>
-        <option value="5">Auto: 5 min</option>
-        <option value="10">Auto: 10 min</option>
-        <option value="15" selected>Auto: 15 min</option>
-        <option value="30">Auto: 30 min</option>
-        <option value="60">Auto: 1 hour</option>
-        <option value="120">Auto: 2 hours</option>
-        <option value="240">Auto: 4 hours</option>
-        <option value="480">Auto: 8 hours</option>
-      </select>
-      <button id="refreshBtn" type="button" class="btn-primary">Refresh</button>
+      <button id="settingsBtn" type="button" class="btn-icon" aria-label="Open settings" title="Settings" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
     </div>
   </header>
 
   <main>
     <div class="error-banner" id="errorBanner" role="alert" hidden></div>
+    <div id="dashboardView" class="view-stack">
     <div class="health-bar" id="healthBar">Select a profile or device to inspect status.</div>
 
     <div class="cards">
@@ -146,9 +155,25 @@
       <div class="table-wrap" id="hotspotTableWrap"></div>
     </section>
 
-    <div class="grid-2">
-      <details class="card profile-panel" id="profilePanel">
-        <summary>Manage Profiles and Device Assignments</summary>
+    <details class="card profile-panel" id="securityAlertsPanel" open>
+      <summary>Security Alerts <span class="pill warn" id="tamperCountBadge" hidden></span></summary>
+      <div class="table-wrap security-alerts-wrap" id="tamperEventsWrap"></div>
+    </details>
+    </div>
+
+    <div id="settingsView" class="view-stack" hidden>
+      <div class="settings-header">
+        <div>
+          <h2>Settings</h2>
+          <p class="subtitle">Manage profiles, device assignments, and cryptographic pairing.</p>
+        </div>
+        <button id="backToDashboardBtn" type="button">&larr; Back to Dashboard</button>
+      </div>
+
+      <section class="card" id="profilePanel">
+        <div class="section-head">
+          <h2>Manage Profiles and Device Assignments</h2>
+        </div>
         <div class="profile-controls">
           <div class="field-group">
             <label for="profileIdInput">Profile ID</label>
@@ -170,10 +195,12 @@
             <div class="table-wrap" id="deviceAssignWrap"></div>
           </div>
         </div>
-      </details>
+      </section>
 
-      <details class="card profile-panel" id="pairingPanel">
-        <summary>Device Pairing (QR Code) and Security Alerts <span class="pill warn" id="tamperCountBadge" hidden></span></summary>
+      <section class="card" id="pairingPanel">
+        <div class="section-head">
+          <h2>Device Pairing (QR Code)</h2>
+        </div>
         <div class="profile-controls">
           <div class="field-group">
             <label for="pairIngestUrlInput">Public Ingest URL (encoded in QR)</label>
@@ -204,12 +231,8 @@
             <h3>Paired Device Keys</h3>
             <div class="table-wrap" id="pairedKeysWrap"></div>
           </div>
-          <div>
-            <h3>Recent Tamper Alerts</h3>
-            <div class="table-wrap" id="tamperEventsWrap"></div>
-          </div>
         </div>
-      </details>
+      </section>
     </div>
   </main>
 

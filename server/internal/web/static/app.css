@@ -81,11 +81,38 @@ body {
   color: var(--color-muted-fg);
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .controls {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+
+.controls-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.btn-icon.active {
+  border-color: var(--color-screen);
+  background: rgba(59, 130, 246, 0.22);
+  color: #ffffff;
 }
 
 .date-nav {
@@ -183,6 +210,26 @@ main {
   padding: 20px;
   display: grid;
   gap: 18px;
+}
+
+.view-stack {
+  display: grid;
+  gap: 18px;
+}
+
+.settings-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-header h2 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--color-foreground);
 }
 
 .error-banner {
@@ -632,6 +679,33 @@ tr:last-child td {
   color: var(--color-foreground);
   list-style-position: inside;
   padding: 4px 0;
+}
+
+.security-alerts-wrap {
+  margin-top: 12px;
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.security-alerts-wrap table {
+  table-layout: auto;
+}
+
+.security-alerts-wrap th:nth-child(1),
+.security-alerts-wrap td:nth-child(1) {
+  white-space: nowrap;
+  width: 150px;
+}
+
+.security-alerts-wrap th:nth-child(2),
+.security-alerts-wrap td:nth-child(2) {
+  width: 210px;
+}
+
+.security-alerts-wrap th:nth-child(3),
+.security-alerts-wrap td:nth-child(3) {
+  white-space: nowrap;
+  width: 190px;
 }
 
 .profile-controls {

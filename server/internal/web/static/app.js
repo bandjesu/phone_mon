@@ -14,6 +14,11 @@ const rangeSelect = requireElement('rangeSelect');
 const bucketSelect = requireElement('bucketSelect');
 const autoRefreshSelect = document.getElementById('autoRefreshSelect');
 const refreshBtn = requireElement('refreshBtn');
+const settingsBtn = requireElement('settingsBtn');
+const backToDashboardBtn = requireElement('backToDashboardBtn');
+const dashboardControls = requireElement('dashboardControls');
+const dashboardView = requireElement('dashboardView');
+const settingsView = requireElement('settingsView');
 const errorBanner = requireElement('errorBanner');
 const profileIdInput = requireElement('profileIdInput');
 const profileNameInput = requireElement('profileNameInput');
@@ -152,7 +157,7 @@ async function loadDirectory() {
         const [devRes, profRes, tamperRes] = await Promise.all([
             fetch('/api/v1/devices'),
             fetch('/api/v1/profiles'),
-            fetch('/api/v1/tamper')
+            fetch('/api/v1/tamper?limit=500')
         ]);
         if (reqId !== directoryReqId)
             return;
@@ -463,19 +468,29 @@ function renderPairingAndTamper() {
         return;
     }
     if (tamperCache.length === 0) {
-        tamperWrap.innerHTML = '<div class="empty">No tamper or signature alerts recorded.</div>';
+        tamperWrap.innerHTML = '<div class="empty">The server has recorded no security alerts.</div>';
         return;
     }
-    renderTable('tamperEventsWrap', tamperCache.slice(0, 20), ['Time', 'Device', 'Event', 'Details'], (ev) => [
-        fmtIsoDateTime(ev.timestamp_ms),
-        `<span class="mono">${escapeHtml(ev.device_id)}</span>`,
-        `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
-        escapeHtml(ev.details)
-    ]);
-    if (tamperCache.length > 20) {
+    const deviceLabelById = new Map();
+    for (const d of devicesCache) {
+        deviceLabelById.set(d.device_id, d.device_label || d.device_id);
+    }
+    renderTable('tamperEventsWrap', tamperCache, ['Time', 'Device', 'Event', 'Details'], (ev) => {
+        const label = deviceLabelById.get(ev.device_id);
+        const deviceCell = label && label !== ev.device_id
+            ? `<div class="app-title">${escapeHtml(label)}</div><div class="app-pkg">${escapeHtml(ev.device_id)}</div>`
+            : `<span class="mono">${escapeHtml(ev.device_id || 'unknown')}</span>`;
+        return [
+            fmtIsoDateTime(ev.timestamp_ms),
+            deviceCell,
+            `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
+            escapeHtml(ev.details || 'No details recorded.')
+        ];
+    });
+    if (tamperCache.length >= 500) {
         const notice = document.createElement('div');
         notice.className = 'metric-sub';
-        notice.textContent = `Showing 20 of ${tamperCache.length} recent alerts.`;
+        notice.textContent = 'Showing the 500 most recent security alerts.';
         tamperWrap.appendChild(notice);
     }
 }
@@ -1178,6 +1193,41 @@ generateTokenBtn.addEventListener('click', () => {
 generateUnlockBtn.addEventListener('click', () => {
     void generateUnlockQr();
 });
+function setActiveView(view, syncHash = true) {
+    const isSettings = view === 'settings';
+    dashboardView.hidden = isSettings;
+    dashboardControls.hidden = isSettings;
+    settingsView.hidden = !isSettings;
+    settingsBtn.classList.toggle('active', isSettings);
+    settingsBtn.setAttribute('aria-pressed', isSettings ? 'true' : 'false');
+    settingsBtn.setAttribute('aria-label', isSettings ? 'Close settings' : 'Open settings');
+    if (syncHash) {
+        if (isSettings && window.location.hash !== '#settings') {
+            window.location.hash = '#settings';
+        }
+        else if (!isSettings && window.location.hash === '#settings') {
+            window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        }
+    }
+}
+settingsBtn.addEventListener('click', () => {
+    setActiveView(settingsView.hidden ? 'settings' : 'dashboard');
+});
+backToDashboardBtn.addEventListener('click', () => {
+    setActiveView('dashboard');
+});
+window.addEventListener('hashchange', () => {
+    setActiveView(window.location.hash === '#settings' ? 'settings' : 'dashboard', false);
+});
+window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !settingsView.hidden) {
+        const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+            setActiveView('dashboard');
+        }
+    }
+});
+setActiveView(window.location.hash === '#settings' ? 'settings' : 'dashboard', false);
 refreshBtn.addEventListener('click', () => {
     void refreshDashboard();
 });
