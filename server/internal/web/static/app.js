@@ -1017,6 +1017,37 @@ function renderSummary(data) {
     const firstBucket = buckets[0];
     const lastBucket = buckets[buckets.length - 1];
     const multiDay = Boolean(firstBucket && lastBucket && (lastBucket.end_ms - firstBucket.start_ms) > 26 * 60 * 60 * 1000);
+    const appLabels = new Map();
+    const registerAppLabel = (pkg, label) => {
+        if (!pkg)
+            return;
+        if (label && label !== pkg) {
+            appLabels.set(pkg, label);
+        }
+        else if (!appLabels.has(pkg)) {
+            appLabels.set(pkg, label || pkg);
+        }
+    };
+    for (const r of data.app_totals ?? [])
+        registerAppLabel(r.package_name, r.app_label);
+    for (const r of data.pip_totals ?? []) {
+        registerAppLabel(r.pip_package, r.pip_app_label);
+        registerAppLabel(r.under_package, r.under_app_label);
+    }
+    for (const r of data.locked_media_totals ?? [])
+        registerAppLabel(r.package_name, r.app_label);
+    for (const s of data.pip_sessions ?? []) {
+        registerAppLabel(s.pip_package, s.pip_app_label);
+        registerAppLabel(s.under_package, s.under_app_label);
+    }
+    for (const s of data.media_sessions ?? [])
+        registerAppLabel(s.package_name, s.app_label);
+    for (const s of data.locked_media_sessions ?? [])
+        registerAppLabel(s.package_name, s.app_label);
+    const fmtDetailApp = (pkg, durMs) => {
+        const label = appLabels.get(pkg) || pkg;
+        return `<span class="detail-app-name" title="${escapeHtml(pkg)}">${escapeHtml(label)}</span> (${fmtDuration(durMs)})`;
+    };
     const barCols = [];
     let selectedIdx = -1;
     const detailRefs = {
@@ -1172,11 +1203,13 @@ function renderSummary(data) {
         else {
             const appList = Object.entries(b.apps ?? {})
                 .sort((a, c) => c[1] - a[1])
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
             const pipList = Object.entries(b.pip_apps ?? {})
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+                .sort((a, c) => c[1] - a[1])
+                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
             const lockedList = Object.entries(b.locked_apps ?? {})
-                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+                .sort((a, c) => c[1] - a[1])
+                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
             const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(', ');
             const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
             const tamperList = (b.tamper_events ?? [])
@@ -1204,10 +1237,10 @@ function renderSummary(data) {
                     `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
                     `</div>` +
                     (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
-                    (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
-                    (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
-                    (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '') +
-                    (mediaTitleList ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span class="mono">${mediaTitleList}</span></div>` : '');
+                    (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span>${appList}</span></div>` : '') +
+                    (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span>${pipList}</span></div>` : '') +
+                    (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span>${lockedList}</span></div>` : '') +
+                    (mediaTitleList ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>` : '');
         }
     };
     buckets.forEach((b, idx) => {
