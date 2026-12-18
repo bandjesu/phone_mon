@@ -319,11 +319,13 @@ object SyncRunner {
                     if (obj.optString("status") == "paired") {
                         val previousAlias = config.activeKeyAlias
                         val unlockPubB64 = obj.optString("unlock_public_key_spki_b64", "").trim()
+                        val lastReportedPointMs = obj.optLong("last_reported_point_ms", 0L)
                         config.savePairingState(
                             activeKeyAlias = candidateAlias,
                             fingerprint = keyMaterial.fingerprintHex,
                             hardwareBacked = keyMaterial.hardwareBacked,
-                            unlockPublicKeySpkiB64 = unlockPubB64
+                            unlockPublicKeySpkiB64 = unlockPubB64,
+                            lastReportedPointMs = lastReportedPointMs
                         )
                         aliasSwitched = true
                         (context.applicationContext as? PhoneMonApp)?.database?.reseal()

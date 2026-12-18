@@ -204,7 +204,8 @@ class AppConfig(context: Context) {
         activeKeyAlias: String,
         fingerprint: String,
         hardwareBacked: Boolean,
-        unlockPublicKeySpkiB64: String
+        unlockPublicKeySpkiB64: String,
+        lastReportedPointMs: Long = 0L
     ) {
         val trimmedAlias = activeKeyAlias.trim()
         require(trimmedAlias.isNotEmpty()) { "Active key alias cannot be blank." }
@@ -217,6 +218,12 @@ class AppConfig(context: Context) {
                 .putLong(KEY_LAST_SEQ, 0L)
             if (unlockPublicKeySpkiB64.isNotBlank()) {
                 editor.putString(KEY_UNLOCK_PUB_SPKI_B64, unlockPublicKeySpkiB64.trim())
+            }
+            // Advance the local usage cursor on re-pair so collection resumes after server history without backdate collisions.
+            val currentCursor = prefs.getLong(KEY_LAST_USAGE_QUERY_MS, 0L)
+            if (lastReportedPointMs > 0L && lastReportedPointMs > currentCursor) {
+                editor.putLong(KEY_LAST_USAGE_QUERY_MS, lastReportedPointMs)
+                editor.remove(KEY_USAGE_CARRY_OVER_STATE)
             }
             commitOrThrow(editor)
             mirrorToDiskLocked()

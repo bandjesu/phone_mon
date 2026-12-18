@@ -773,3 +773,133 @@ func TestSignedPingReplayMismatchAndHeaderValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairReturnsLastReportedPointMs(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	pairWithNewKey := func() (*ecdsa.PrivateKey, int64) {
+		t.Helper()
+		startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader([]byte(`{"device_id":"kid-repair"}`)))
+		startReq.Header.Set("Content-Type", "application/json")
+		startRec := httptest.NewRecorder()
+		h.ServeHTTP(startRec, startReq)
+		if startRec.Code != http.StatusOK {
+			t.Fatalf("start pairing: %d %s", startRec.Code, startRec.Body.String())
+		}
+		var startResp struct {
+			PairingToken string `json:"pairing_token"`
+		}
+		if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+			t.Fatalf("decode start resp: %v", err)
+		}
+
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		spkiDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+		if err != nil {
+			t.Fatalf("marshal spki: %v", err)
+		}
+		tokenHash := deviceauth.HashToken(startResp.PairingToken)
+		spkiHash := deviceauth.SHA256Hex(spkiDER)
+		sig, err := deviceauth.SignPayload(priv, deviceauth.CanonicalPairPayload("kid-repair", tokenHash, nowMs, spkiHash))
+		if err != nil {
+			t.Fatalf("sign pair: %v", err)
+		}
+		pairBody, err := json.Marshal(model.PairRequest{
+			PairingToken:     startResp.PairingToken,
+			DeviceID:         "kid-repair",
+			DeviceLabel:      "Kid Phone",
+			PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spkiDER),
+			HardwareBacked:   true,
+			TimestampMs:      nowMs,
+			SignatureB64:     base64.StdEncoding.EncodeToString(sig),
+		})
+		if err != nil {
+			t.Fatalf("marshal pair: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", "kid-cn")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pair: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			LastReportedPointMs int64 `json:"last_reported_point_ms"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode pair resp: %v", err)
+		}
+		return priv, resp.LastReportedPointMs
+	}
+
+	// 1. Initial pairing returns last_reported_point_ms = 0.
+	priv1, firstPoint := pairWithNewKey()
+	if firstPoint != 0 {
+		t.Fatalf("initial last_reported_point_ms = %d, want 0", firstPoint)
+	}
+
+	// 2. Upload a signed report advancing last_reported_point_ms.
+	reportEndMs := nowMs - 60*1000
+	repBody, err := json.Marshal(model.ReportBatch{
+		BatchID:  "b-repair-1",
+		DeviceID: "kid-repair",
+		SentAtMs: nowMs,
+		AppSessions: []model.AppSession{
+			{
+				ID:          "a-repair-1",
+				PackageName: "com.whatsapp",
+				AppLabel:    "WhatsApp",
+				StartMs:     nowMs - 5*60*1000,
+				EndMs:       reportEndMs,
+				Category:    "foreground",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	repSig, err := deviceauth.SignPayload(priv1, deviceauth.CanonicalRequestPayload(
+		http.MethodPost, "/ingest/v1/report", "kid-repair", nowMs, 1, deviceauth.SHA256Hex(repBody),
+	))
+	if err != nil {
+		t.Fatalf("sign report: %v", err)
+	}
+	repReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(repBody))
+	repReq.Header.Set("Content-Type", "application/json")
+	repReq.Header.Set("X-Client-Cert-CN", "kid-cn")
+	repReq.Header.Set("X-PhoneMon-Device-Id", "kid-repair")
+	repReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	repReq.Header.Set("X-PhoneMon-Seq", "1")
+	repReq.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(repSig))
+	repRec := httptest.NewRecorder()
+	h.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("signed report failed: %d %s", repRec.Code, repRec.Body.String())
+	}
+
+	// 3. Unpair and re-pair, then check that last_reported_point_ms matches reportEndMs.
+	unpairRec := httptest.NewRecorder()
+	h.ServeHTTP(unpairRec, httptest.NewRequest(http.MethodDelete, "/api/v1/devices/pairing?device_id=kid-repair", nil))
+	if unpairRec.Code != http.StatusOK {
+		t.Fatalf("unpair failed: %d %s", unpairRec.Code, unpairRec.Body.String())
+	}
+
+	_, repairPoint := pairWithNewKey()
+	if repairPoint != reportEndMs {
+		t.Fatalf("re-pair last_reported_point_ms = %d, want %d", repairPoint, reportEndMs)
+	}
+}

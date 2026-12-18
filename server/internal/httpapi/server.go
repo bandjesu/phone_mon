@@ -342,12 +342,18 @@ func handleIngestPair(
 			writeJSONError(w, http.StatusInternalServerError, "server failed to load unlock key")
 			return
 		}
+		lastReportedPointMs, err := store.GetDeviceLastReportedPoint(r.Context(), req.DeviceID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load device report cursor")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":                     "paired",
 			"device_id":                  req.DeviceID,
 			"key_fingerprint":            fingerprint,
 			"hardware_backed":            req.HardwareBacked,
 			"unlock_public_key_spki_b64": unlockPubB64,
+			"last_reported_point_ms":     lastReportedPointMs,
 		})
 	}
 }

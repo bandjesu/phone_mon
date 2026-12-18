@@ -922,9 +922,19 @@ function renderSummary(data) {
         }
         const statusStrip = document.createElement('div');
         const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
-        statusStrip.className = `status-bar status-${st}`;
+        const isFutureAtRender = b.start_ms > Date.now();
+        statusStrip.className = `status-bar status-${isFutureAtRender && st === 'missing' ? 'future' : st}`;
         col.appendChild(statusStrip);
         const showDetail = () => {
+            if (b.start_ms > Date.now()) {
+                detail.innerHTML =
+                    `<div class="detail-header">` +
+                        `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
+                        `<span class="pill future">Future period</span>` +
+                        `</div>` +
+                        `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
+                return;
+            }
             const appList = Object.entries(b.apps ?? {})
                 .sort((a, c) => c[1] - a[1])
                 .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');

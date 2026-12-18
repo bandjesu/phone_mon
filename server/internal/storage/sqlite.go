@@ -72,6 +72,7 @@ type Store interface {
 		nowMs int64,
 	) error
 	GetDeviceKey(ctx context.Context, deviceID string) (*model.DeviceKeyRecord, error)
+	GetDeviceLastReportedPoint(ctx context.Context, deviceID string) (int64, error)
 	RevokeDevicePairing(ctx context.Context, deviceID string) error
 	RecordTamperEvent(ctx context.Context, deviceID, eventType, details string, nowMs int64) error
 	ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error)
@@ -1917,6 +1918,26 @@ func (s *SQLiteStore) CompletePairing(
 		return fmt.Errorf("commit tx: %w", err)
 	}
 	return nil
+}
+
+// GetDeviceLastReportedPoint returns the highest telemetry timestamp accepted for deviceID, or 0 if none exists.
+func (s *SQLiteStore) GetDeviceLastReportedPoint(ctx context.Context, deviceID string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var lastPointMs int64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT last_reported_point_ms FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&lastPointMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("query device last reported point: %w", err)
+	}
+	return lastPointMs, nil
 }
 
 // GetDeviceKey loads the paired public key record for deviceID.
