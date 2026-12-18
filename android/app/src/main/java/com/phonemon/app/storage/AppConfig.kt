@@ -3,44 +3,72 @@ package com.phonemon.app.storage
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 
 /**
- * Stores user-configured endpoint settings, device identifiers, and sync state.
+ * Stores user-configured endpoint settings, pairing state, unlock verification state, and sync state.
+ * Commits all persistent settings synchronously to SharedPreferences and mirrors them to an
+ * fsynced atomic JSON file in private app storage.
  */
 class AppConfig(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val persistentStore = PersistentConfigStore(File(appContext.filesDir, PERSISTENT_FILE_NAME))
+
+    init {
+        restoreFromPersistentMirrorIfNeeded()
+    }
 
     var ingestBaseUrl: String
         get() = prefs.getString(KEY_INGEST_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_INGEST_URL, value.trim().trimEnd('/')).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putString(KEY_INGEST_URL, value.trim().trimEnd('/')))
+                mirrorToDiskLocked()
+            }
+        }
 
     var deviceId: String
         get() {
             val existing = prefs.getString(KEY_DEVICE_ID, null)
             if (!existing.isNullOrBlank()) return existing
-            synchronized(deviceIdLock) {
+            synchronized(configLock) {
                 val rechecked = prefs.getString(KEY_DEVICE_ID, null)
                 if (!rechecked.isNullOrBlank()) return rechecked
                 val generated = "android-" + UUID.randomUUID().toString().take(8)
                 commitOrThrow(prefs.edit().putString(KEY_DEVICE_ID, generated))
+                mirrorToDiskLocked()
                 return generated
             }
         }
         set(value) {
-            synchronized(deviceIdLock) {
+            synchronized(configLock) {
                 commitOrThrow(prefs.edit().putString(KEY_DEVICE_ID, value.trim()))
+                mirrorToDiskLocked()
             }
         }
 
     var deviceLabel: String
         get() = prefs.getString(KEY_DEVICE_LABEL, Build.MODEL) ?: Build.MODEL
-        set(value) = prefs.edit().putString(KEY_DEVICE_LABEL, value.trim()).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putString(KEY_DEVICE_LABEL, value.trim()))
+                mirrorToDiskLocked()
+            }
+        }
 
     var wifiOnly: Boolean
         get() = prefs.getBoolean(KEY_WIFI_ONLY, true)
-        set(value) = prefs.edit().putBoolean(KEY_WIFI_ONLY, value).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putBoolean(KEY_WIFI_ONLY, value))
+                mirrorToDiskLocked()
+            }
+        }
 
     var reportIntervalMinutes: Int
         get() = prefs.getInt(KEY_REPORT_INTERVAL_MIN, ConfigValidator.DEFAULT_REPORT_INTERVAL_MIN)
@@ -50,7 +78,10 @@ class AppConfig(context: Context) {
                 ConfigValidator.MIN_REPORT_INTERVAL_MIN,
                 ConfigValidator.MAX_REPORT_INTERVAL_MIN
             )
-            prefs.edit().putInt(KEY_REPORT_INTERVAL_MIN, clamped).apply()
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putInt(KEY_REPORT_INTERVAL_MIN, clamped))
+                mirrorToDiskLocked()
+            }
         }
 
     var lastUsageQueryMs: Long
@@ -77,15 +108,30 @@ class AppConfig(context: Context) {
 
     var isPaired: Boolean
         get() = prefs.getBoolean(KEY_IS_PAIRED, false)
-        set(value) = prefs.edit().putBoolean(KEY_IS_PAIRED, value).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putBoolean(KEY_IS_PAIRED, value))
+                mirrorToDiskLocked()
+            }
+        }
 
     var pairedKeyFingerprint: String
         get() = prefs.getString(KEY_PAIRED_FP, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_PAIRED_FP, value).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putString(KEY_PAIRED_FP, value))
+                mirrorToDiskLocked()
+            }
+        }
 
     var pairedHardwareBacked: Boolean
         get() = prefs.getBoolean(KEY_PAIRED_HW, false)
-        set(value) = prefs.edit().putBoolean(KEY_PAIRED_HW, value).apply()
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putBoolean(KEY_PAIRED_HW, value))
+                mirrorToDiskLocked()
+            }
+        }
 
     var activeKeyAlias: String
         get() {
@@ -95,22 +141,289 @@ class AppConfig(context: Context) {
         set(value) {
             val trimmed = value.trim()
             require(trimmed.isNotEmpty()) { "Active key alias cannot be blank." }
-            synchronized(keyAliasLock) {
+            synchronized(configLock) {
                 commitOrThrow(prefs.edit().putString(KEY_ACTIVE_KEY_ALIAS, trimmed))
+                mirrorToDiskLocked()
             }
         }
 
+    var unlockPublicKeySpkiB64: String
+        get() = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "") ?: ""
+        set(value) {
+            synchronized(configLock) {
+                commitOrThrow(prefs.edit().putString(KEY_UNLOCK_PUB_SPKI_B64, value.trim()))
+                mirrorToDiskLocked()
+            }
+        }
+
+    var dbIntegritySeq: Long
+        get() = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L)
+        private set(value) {
+            commitOrThrow(prefs.edit().putLong(KEY_DB_INTEGRITY_SEQ, value))
+        }
+
+    var dbIntegrityDigest: String
+        get() = prefs.getString(KEY_DB_INTEGRITY_DIGEST, "") ?: ""
+        private set(value) {
+            commitOrThrow(prefs.edit().putString(KEY_DB_INTEGRITY_DIGEST, value))
+        }
+
+    var lastIntegrityStatus: String
+        get() = prefs.getString(KEY_LAST_INTEGRITY_STATUS, "Not yet verified") ?: "Not yet verified"
+        set(value) {
+            prefs.edit().putString(KEY_LAST_INTEGRITY_STATUS, value).apply()
+        }
+
+    fun saveServerSettings(
+        ingestBaseUrl: String,
+        deviceId: String,
+        deviceLabel: String,
+        reportIntervalMinutes: Int,
+        wifiOnly: Boolean
+    ) {
+        val clamped = reportIntervalMinutes.coerceIn(
+            ConfigValidator.MIN_REPORT_INTERVAL_MIN,
+            ConfigValidator.MAX_REPORT_INTERVAL_MIN
+        )
+        synchronized(configLock) {
+            commitOrThrow(
+                prefs.edit()
+                    .putString(KEY_INGEST_URL, ingestBaseUrl.trim().trimEnd('/'))
+                    .putString(KEY_DEVICE_ID, deviceId.trim())
+                    .putString(KEY_DEVICE_LABEL, deviceLabel.trim())
+                    .putInt(KEY_REPORT_INTERVAL_MIN, clamped)
+                    .putBoolean(KEY_WIFI_ONLY, wifiOnly)
+            )
+            mirrorToDiskLocked()
+        }
+    }
+
+    fun savePairingState(
+        activeKeyAlias: String,
+        fingerprint: String,
+        hardwareBacked: Boolean,
+        unlockPublicKeySpkiB64: String
+    ) {
+        val trimmedAlias = activeKeyAlias.trim()
+        require(trimmedAlias.isNotEmpty()) { "Active key alias cannot be blank." }
+        synchronized(configLock) {
+            val editor = prefs.edit()
+                .putString(KEY_ACTIVE_KEY_ALIAS, trimmedAlias)
+                .putBoolean(KEY_IS_PAIRED, true)
+                .putString(KEY_PAIRED_FP, fingerprint)
+                .putBoolean(KEY_PAIRED_HW, hardwareBacked)
+                .putLong(KEY_LAST_SEQ, 0L)
+            if (unlockPublicKeySpkiB64.isNotBlank()) {
+                editor.putString(KEY_UNLOCK_PUB_SPKI_B64, unlockPublicKeySpkiB64.trim())
+            }
+            commitOrThrow(editor)
+            mirrorToDiskLocked()
+        }
+    }
+
+    fun recordDbIntegritySeal(seq: Long, stateDigestHex: String) {
+        synchronized(configLock) {
+            commitOrThrow(
+                prefs.edit()
+                    .putLong(KEY_DB_INTEGRITY_SEQ, seq)
+                    .putString(KEY_DB_INTEGRITY_DIGEST, stateDigestHex)
+            )
+            mirrorToDiskLocked()
+        }
+    }
+
+    fun addPendingIntegrityAlert(reason: String) {
+        val trimmed = reason.trim().take(256)
+        if (trimmed.isEmpty()) return
+        synchronized(configLock) {
+            val list = loadPendingIntegrityAlertsLocked().toMutableList()
+            if (!list.contains(trimmed)) {
+                list.add(trimmed)
+                while (list.size > MAX_PENDING_ALERTS) {
+                    list.removeAt(0)
+                }
+                val arr = JSONArray()
+                for (item in list) arr.put(item)
+                commitOrThrow(prefs.edit().putString(KEY_PENDING_INTEGRITY_ALERTS, arr.toString()))
+            }
+        }
+    }
+
+    fun getPendingIntegrityAlerts(): List<String> {
+        synchronized(configLock) {
+            return loadPendingIntegrityAlertsLocked()
+        }
+    }
+
+    fun clearPendingIntegrityAlerts(sent: List<String>) {
+        if (sent.isEmpty()) return
+        synchronized(configLock) {
+            val remaining = loadPendingIntegrityAlertsLocked().filterNot { sent.contains(it) }
+            val arr = JSONArray()
+            for (item in remaining) arr.put(item)
+            commitOrThrow(prefs.edit().putString(KEY_PENDING_INTEGRITY_ALERTS, arr.toString()))
+        }
+    }
+
+    fun isUnlockNonceUsed(nonce: String): Boolean {
+        synchronized(configLock) {
+            return loadUsedUnlockNoncesLocked().containsKey(nonce)
+        }
+    }
+
+    fun recordUsedUnlockNonce(nonce: String, issuedAtMs: Long, nowMs: Long) {
+        synchronized(configLock) {
+            val nonces = loadUsedUnlockNoncesLocked().toMutableMap()
+            // Prune nonces older than 15 minutes (well past the 3-minute unlock window).
+            val cutoff = nowMs - UNLOCK_NONCE_RETENTION_MS
+            val iter = nonces.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().value < cutoff) {
+                    iter.remove()
+                }
+            }
+            nonces[nonce] = issuedAtMs
+            val obj = JSONObject()
+            for ((k, v) in nonces) obj.put(k, v)
+            commitOrThrow(prefs.edit().putString(KEY_USED_UNLOCK_NONCES, obj.toString()))
+            mirrorToDiskLocked()
+        }
+    }
+
     fun nextSequenceNumber(): Long {
-        synchronized(seqLock) {
+        synchronized(configLock) {
             val next = prefs.getLong(KEY_LAST_SEQ, 0L) + 1L
             commitOrThrow(prefs.edit().putLong(KEY_LAST_SEQ, next))
+            mirrorToDiskLocked()
             return next
         }
     }
 
     fun resetSequenceNumber() {
-        synchronized(seqLock) {
+        synchronized(configLock) {
             commitOrThrow(prefs.edit().putLong(KEY_LAST_SEQ, 0L))
+            mirrorToDiskLocked()
+        }
+    }
+
+    private fun restoreFromPersistentMirrorIfNeeded() {
+        synchronized(configLock) {
+            val disk = persistentStore.load() ?: return
+            val prefUrl = prefs.getString(KEY_INGEST_URL, "").orEmpty()
+            val prefPaired = prefs.getBoolean(KEY_IS_PAIRED, false)
+            val prefSeq = prefs.getLong(KEY_LAST_SEQ, 0L)
+            val prefDbSeq = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L)
+            val prefUnlockKey = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "").orEmpty()
+
+            val needsRestore =
+                (prefUrl.isBlank() && disk.ingestBaseUrl.isNotBlank()) ||
+                (!prefPaired && disk.isPaired) ||
+                (prefSeq < disk.lastSeq) ||
+                (prefDbSeq < disk.dbIntegritySeq) ||
+                (prefUnlockKey.isBlank() && disk.unlockPublicKeySpkiB64.isNotBlank())
+
+            if (!needsRestore) return
+
+            val editor = prefs.edit()
+            if (prefUrl.isBlank() && disk.ingestBaseUrl.isNotBlank()) {
+                editor.putString(KEY_INGEST_URL, disk.ingestBaseUrl)
+            }
+            if (prefs.getString(KEY_DEVICE_ID, null).isNullOrBlank() && disk.deviceId.isNotBlank()) {
+                editor.putString(KEY_DEVICE_ID, disk.deviceId)
+            }
+            if (prefs.getString(KEY_DEVICE_LABEL, null).isNullOrBlank() && disk.deviceLabel.isNotBlank()) {
+                editor.putString(KEY_DEVICE_LABEL, disk.deviceLabel)
+            }
+            if (!prefs.contains(KEY_WIFI_ONLY)) {
+                editor.putBoolean(KEY_WIFI_ONLY, disk.wifiOnly)
+            }
+            if (!prefs.contains(KEY_REPORT_INTERVAL_MIN)) {
+                editor.putInt(KEY_REPORT_INTERVAL_MIN, disk.reportIntervalMinutes)
+            }
+            if (!prefPaired && disk.isPaired) {
+                editor.putBoolean(KEY_IS_PAIRED, true)
+                editor.putString(KEY_PAIRED_FP, disk.pairedKeyFingerprint)
+                editor.putBoolean(KEY_PAIRED_HW, disk.pairedHardwareBacked)
+                editor.putString(KEY_ACTIVE_KEY_ALIAS, disk.activeKeyAlias)
+            }
+            if (prefSeq < disk.lastSeq) {
+                editor.putLong(KEY_LAST_SEQ, disk.lastSeq)
+            }
+            if (prefUnlockKey.isBlank() && disk.unlockPublicKeySpkiB64.isNotBlank()) {
+                editor.putString(KEY_UNLOCK_PUB_SPKI_B64, disk.unlockPublicKeySpkiB64)
+            }
+            if (prefDbSeq < disk.dbIntegritySeq) {
+                editor.putLong(KEY_DB_INTEGRITY_SEQ, disk.dbIntegritySeq)
+                editor.putString(KEY_DB_INTEGRITY_DIGEST, disk.dbIntegrityDigest)
+            }
+            if (disk.usedUnlockNonces.isNotEmpty()) {
+                val merged = loadUsedUnlockNoncesLocked().toMutableMap()
+                for ((k, v) in disk.usedUnlockNonces) {
+                    merged[k] = v
+                }
+                val obj = JSONObject()
+                for ((k, v) in merged) obj.put(k, v)
+                editor.putString(KEY_USED_UNLOCK_NONCES, obj.toString())
+            }
+            editor.commit()
+        }
+    }
+
+    private fun mirrorToDiskLocked() {
+        val snap = PersistentConfigStore.Snapshot(
+            ingestBaseUrl = prefs.getString(KEY_INGEST_URL, "") ?: "",
+            deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
+            deviceLabel = prefs.getString(KEY_DEVICE_LABEL, Build.MODEL) ?: Build.MODEL,
+            wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true),
+            reportIntervalMinutes = prefs.getInt(KEY_REPORT_INTERVAL_MIN, ConfigValidator.DEFAULT_REPORT_INTERVAL_MIN)
+                .coerceIn(ConfigValidator.MIN_REPORT_INTERVAL_MIN, ConfigValidator.MAX_REPORT_INTERVAL_MIN),
+            isPaired = prefs.getBoolean(KEY_IS_PAIRED, false),
+            pairedKeyFingerprint = prefs.getString(KEY_PAIRED_FP, "") ?: "",
+            pairedHardwareBacked = prefs.getBoolean(KEY_PAIRED_HW, false),
+            activeKeyAlias = prefs.getString(KEY_ACTIVE_KEY_ALIAS, DEFAULT_KEY_ALIAS)
+                ?.ifBlank { DEFAULT_KEY_ALIAS } ?: DEFAULT_KEY_ALIAS,
+            lastSeq = prefs.getLong(KEY_LAST_SEQ, 0L),
+            unlockPublicKeySpkiB64 = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "") ?: "",
+            dbIntegritySeq = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L),
+            dbIntegrityDigest = prefs.getString(KEY_DB_INTEGRITY_DIGEST, "") ?: "",
+            usedUnlockNonces = loadUsedUnlockNoncesLocked()
+        )
+        try {
+            persistentStore.save(snap)
+        } catch (_: IOException) {
+            // SharedPreferences commit already succeeded; keep running if the secondary mirror fails.
+        }
+    }
+
+    private fun loadPendingIntegrityAlertsLocked(): List<String> {
+        val raw = prefs.getString(KEY_PENDING_INTEGRITY_ALERTS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val out = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "").trim()
+                if (item.isNotEmpty()) out.add(item)
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadUsedUnlockNoncesLocked(): Map<String, Long> {
+        val raw = prefs.getString(KEY_USED_UNLOCK_NONCES, null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            val out = mutableMapOf<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optLong(k, 0L)
+                if (k.isNotBlank() && v > 0L) out[k] = v
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 
@@ -122,10 +435,9 @@ class AppConfig(context: Context) {
 
     companion object {
         const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
-        private val deviceIdLock = Any()
-        private val keyAliasLock = Any()
-        private val seqLock = Any()
+        private val configLock = Any()
         private const val PREFS_NAME = "phonemon_config"
+        private const val PERSISTENT_FILE_NAME = "phonemon_persistent_config.json"
         private const val KEY_INGEST_URL = "ingest_base_url"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_LABEL = "device_label"
@@ -140,5 +452,13 @@ class AppConfig(context: Context) {
         private const val KEY_PAIRED_HW = "paired_hardware_backed"
         private const val KEY_LAST_SEQ = "last_seq"
         private const val KEY_ACTIVE_KEY_ALIAS = "active_key_alias"
+        private const val KEY_UNLOCK_PUB_SPKI_B64 = "unlock_public_key_spki_b64"
+        private const val KEY_DB_INTEGRITY_SEQ = "db_integrity_seq"
+        private const val KEY_DB_INTEGRITY_DIGEST = "db_integrity_digest"
+        private const val KEY_LAST_INTEGRITY_STATUS = "last_integrity_status"
+        private const val KEY_PENDING_INTEGRITY_ALERTS = "pending_integrity_alerts"
+        private const val KEY_USED_UNLOCK_NONCES = "used_unlock_nonces"
+        private const val MAX_PENDING_ALERTS = 16
+        private const val UNLOCK_NONCE_RETENTION_MS = 15L * 60L * 1000L
     }
 }

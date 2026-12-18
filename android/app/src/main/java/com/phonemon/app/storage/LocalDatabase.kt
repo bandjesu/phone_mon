@@ -9,11 +9,17 @@ import com.phonemon.app.core.HeartbeatRecord
 import com.phonemon.app.core.HotspotSessionRecord
 import com.phonemon.app.core.MediaSessionRecord
 import com.phonemon.app.core.PipSessionRecord
+import com.phonemon.app.security.DatabaseIntegrity
+import com.phonemon.app.security.DeviceKeyStore
+import com.phonemon.app.security.RequestSigner
 
 /**
  * Buffers session records in local SQLite storage until the server accepts them.
+ * Seals unsynced records with an Android Keystore ECDSA P-256 signature on every mutation.
  */
 class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+    private val appContext = context.applicationContext ?: context
+    private val keyStore = DeviceKeyStore()
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         // Enable WAL mode for concurrent reads. SQLite uses the default journal mode if WAL fails.
@@ -65,6 +71,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         )
         createHeartbeatsTable(db)
         createHotspotTable(db)
+        createIntegrityTable(db)
         createIndexes(db)
     }
 
@@ -80,6 +87,25 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             createHotspotTable(db)
             createHotspotIndexes(db)
         }
+        if (oldVersion < 5) {
+            createIntegrityTable(db)
+        }
+    }
+
+    private fun createIntegrityTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS db_integrity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                seq INTEGER NOT NULL,
+                state_digest TEXT NOT NULL,
+                signature_b64 TEXT NOT NULL,
+                key_alias TEXT NOT NULL,
+                key_fingerprint TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createHotspotTable(db: SQLiteDatabase) {
@@ -173,6 +199,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 db.insertWithOnConflict("app_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
             }
             pruneExcessUnsynced(db, "app_sessions")
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -197,6 +224,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             }
             db.insertWithOnConflict("pip_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
             pruneExcessUnsynced(db, "pip_sessions")
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -223,6 +251,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 db.insertWithOnConflict("media_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
             }
             pruneExcessUnsynced(db, "media_sessions")
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -321,6 +350,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             }
             db.insertWithOnConflict("heartbeats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             pruneExcessUnsyncedHeartbeats(db)
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -379,6 +409,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 db.insertWithOnConflict("hotspot_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
             }
             pruneExcessUnsynced(db, "hotspot_sessions")
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -431,6 +462,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.delete("media_sessions", "synced = 1 AND end_ms < ?", args)
             db.delete("hotspot_sessions", "synced = 1 AND end_ms < ?", args)
             db.delete("heartbeats", "synced = 1 AND timestamp_ms < ?", args)
+            sealDatabaseLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -514,9 +546,265 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         )
     }
 
+    @Synchronized
+    fun verifyIntegrity(): DatabaseIntegrity.IntegrityResult {
+        val config = AppConfig(appContext)
+        val db = writableDatabase
+        val sealRow = readIntegrityRowLocked(db)
+        if (sealRow == null) {
+            if (config.dbIntegritySeq > 0L) {
+                val reason = "Database integrity seal was deleted or reset."
+                config.addPendingIntegrityAlert(reason)
+                config.lastIntegrityStatus = "TAMPERED: $reason"
+                resealLocked(db)
+                return DatabaseIntegrity.IntegrityResult.Tampered(reason)
+            }
+            // Fresh or newly upgraded v5 database: create the initial hardware-signed seal.
+            val initialSeq = resealLocked(db)
+            config.lastIntegrityStatus = "Verified (seq=$initialSeq)"
+            return DatabaseIntegrity.IntegrityResult.Valid(initialSeq)
+        }
+
+        val actualDigest = computeCurrentDigestLocked(db, sealRow.seq)
+        val sigBytes = try {
+            RequestSigner.decodeBase64(sealRow.signatureB64)
+        } catch (_: Exception) {
+            ByteArray(0)
+        }
+        val pubKey = keyStore.getPublicKey(sealRow.keyAlias)
+        val result = DatabaseIntegrity.verifySeal(
+            sealedSeq = sealRow.seq,
+            expectedMinSeq = config.dbIntegritySeq,
+            sealedDigestHex = sealRow.stateDigest,
+            actualDigestHex = actualDigest,
+            signatureDer = sigBytes,
+            publicKey = pubKey
+        )
+        when (result) {
+            is DatabaseIntegrity.IntegrityResult.Valid -> {
+                val hwTag = if (config.isPaired && config.pairedHardwareBacked) "HW key" else "Keystore"
+                config.lastIntegrityStatus = "Verified ($hwTag, seq=${result.seq})"
+            }
+            is DatabaseIntegrity.IntegrityResult.Tampered -> {
+                config.addPendingIntegrityAlert(result.reason)
+                config.lastIntegrityStatus = "TAMPERED: ${result.reason}"
+                resealLocked(db)
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun reseal() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            resealLocked(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private data class IntegrityRow(
+        val seq: Long,
+        val stateDigest: String,
+        val signatureB64: String,
+        val keyAlias: String,
+        val keyFingerprint: String
+    )
+
+    private fun readIntegrityRowLocked(db: SQLiteDatabase): IntegrityRow? {
+        db.rawQuery(
+            "SELECT seq, state_digest, signature_b64, key_alias, key_fingerprint FROM db_integrity WHERE id = 1",
+            null
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return IntegrityRow(
+                seq = c.getLong(0),
+                stateDigest = c.getString(1),
+                signatureB64 = c.getString(2),
+                keyAlias = c.getString(3),
+                keyFingerprint = c.getString(4)
+            )
+        }
+    }
+
+    private fun resealLocked(db: SQLiteDatabase): Long {
+        return sealDatabaseLocked(db)
+    }
+
+    private fun sealDatabaseLocked(db: SQLiteDatabase): Long {
+        val config = AppConfig(appContext)
+        val currentDbSeq = readIntegrityRowLocked(db)?.seq ?: 0L
+        val nextSeq = maxOf(currentDbSeq, config.dbIntegritySeq) + 1L
+        val digest = computeCurrentDigestLocked(db, nextSeq)
+        val payload = DatabaseIntegrity.canonicalSealPayload(nextSeq, digest)
+
+        return try {
+            val (alias, fingerprint) = selectIntegrityKeyAlias(config)
+            val sig = keyStore.sign(payload, alias)
+            val sigB64 = RequestSigner.encodeBase64(sig)
+            val cv = ContentValues().apply {
+                put("id", 1)
+                put("seq", nextSeq)
+                put("state_digest", digest)
+                put("signature_b64", sigB64)
+                put("key_alias", alias)
+                put("key_fingerprint", fingerprint)
+                put("updated_at_ms", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("db_integrity", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            config.recordDbIntegritySeal(nextSeq, digest)
+            nextSeq
+        } catch (_: Exception) {
+            // Do not fail telemetry writes if Keystore is temporarily unavailable.
+            currentDbSeq
+        }
+    }
+
+    private fun selectIntegrityKeyAlias(config: AppConfig): Pair<String, String> {
+        if (config.isPaired && keyStore.hasKey(config.activeKeyAlias)) {
+            return config.activeKeyAlias to config.pairedKeyFingerprint
+        }
+        val mat = keyStore.getOrCreateIntegrityKey()
+        return DeviceKeyStore.DB_INTEGRITY_KEY_ALIAS to mat.fingerprintHex
+    }
+
+    private fun computeCurrentDigestLocked(db: SQLiteDatabase, seq: Long): String {
+        val apps = queryUnsyncedAppsLocked(db)
+        val pips = queryUnsyncedPipsLocked(db)
+        val media = queryUnsyncedMediaLocked(db)
+        val hotspots = queryUnsyncedHotspotsLocked(db)
+        val heartbeats = queryUnsyncedHeartbeatsLocked(db)
+        return DatabaseIntegrity.computeStateDigest(seq, apps, pips, media, hotspots, heartbeats)
+    }
+
+    private fun queryUnsyncedAppsLocked(db: SQLiteDatabase): List<AppSessionRecord> {
+        val out = mutableListOf<AppSessionRecord>()
+        db.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced = 0 ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    AppSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        category = c.getString(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun queryUnsyncedPipsLocked(db: SQLiteDatabase): List<PipSessionRecord> {
+        val out = mutableListOf<PipSessionRecord>()
+        db.rawQuery(
+            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced = 0 ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    PipSessionRecord(
+                        id = c.getString(0),
+                        pipPackage = c.getString(1),
+                        pipAppLabel = c.getString(2),
+                        underPackage = c.getString(3),
+                        underAppLabel = c.getString(4),
+                        startMs = c.getLong(5),
+                        endMs = c.getLong(6),
+                        source = c.getString(7)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun queryUnsyncedMediaLocked(db: SQLiteDatabase): List<MediaSessionRecord> {
+        val out = mutableListOf<MediaSessionRecord>()
+        db.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output FROM media_sessions WHERE synced = 0 ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    MediaSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        screenState = c.getString(5),
+                        audioOutput = c.getString(6)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun queryUnsyncedHotspotsLocked(db: SQLiteDatabase): List<HotspotSessionRecord> {
+        val out = mutableListOf<HotspotSessionRecord>()
+        db.rawQuery(
+            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced = 0 ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    HotspotSessionRecord(
+                        id = c.getString(0),
+                        startMs = c.getLong(1),
+                        endMs = c.getLong(2),
+                        source = c.getString(3)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun queryUnsyncedHeartbeatsLocked(db: SQLiteDatabase): List<HeartbeatRecord> {
+        val out = mutableListOf<HeartbeatRecord>()
+        db.rawQuery(
+            """
+            SELECT timestamp_ms, usage_access_granted, notification_access_granted,
+                   accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+                   device_model, report_interval_minutes, source
+            FROM heartbeats
+            WHERE synced = 0
+            ORDER BY timestamp_ms ASC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    HeartbeatRecord(
+                        timestampMs = c.getLong(0),
+                        usageAccessGranted = c.getInt(1) != 0,
+                        notificationAccessGranted = c.getInt(2) != 0,
+                        accessibilityEnabled = c.getInt(3) != 0,
+                        batteryOptIgnored = c.getInt(4) != 0,
+                        appVersion = c.getString(5),
+                        androidSdk = c.getInt(6),
+                        deviceModel = c.getString(7),
+                        reportIntervalMinutes = c.getInt(8),
+                        source = c.getString(9)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
     companion object {
         private const val DB_NAME = "phonemon_local.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
         private const val UPDATE_CHUNK_SIZE = 500
         private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
     }

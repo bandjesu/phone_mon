@@ -47,13 +47,14 @@ object UsageEventParser {
         windowEndMs: Long,
         labelResolver: (String) -> String = { it }
     ): List<AppSessionRecord> {
-        return parseIncremental(events, windowEndMs, null, labelResolver).sessions
+        return parseIncremental(events, windowEndMs, null, true, labelResolver).sessions
     }
 
     fun parseIncremental(
         events: List<RawUsageEvent>,
         windowEndMs: Long,
         previousStateJson: String?,
+        isScreenInteractive: Boolean = true,
         labelResolver: (String) -> String = { it }
     ): IncrementalResult {
         val activeApps = mutableMapOf<String, ActiveAppState>()
@@ -113,10 +114,7 @@ object UsageEventParser {
                 }
                 EVENT_KEYGUARD_SHOWN -> {
                     closeAllApps(ev.timestampMs)
-                    val currentScreen = screenStartMs
-                    if (currentScreen != null && ev.timestampMs < currentScreen) {
-                        screenStartMs = ev.timestampMs
-                    }
+                    closeScreen(ev.timestampMs)
                 }
                 EVENT_ACTIVITY_RESUMED -> {
                     if (ev.packageName.isNotBlank()) {
@@ -164,21 +162,34 @@ object UsageEventParser {
         }
 
         if (windowEndMs > 0) {
-            for ((pkg, state) in activeApps) {
-                if (windowEndMs < state.startMs) {
-                    state.startMs = windowEndMs
-                } else if (windowEndMs - state.startMs >= MIN_DURATION_MS) {
-                    emitSession(result, pkg, labelResolver(pkg), state.startMs, windowEndMs, "foreground")
-                    state.startMs = windowEndMs
+            if (!isScreenInteractive) {
+                // Screen is off or locked at sync time: close open intervals at the last observed event
+                // instead of carrying them forward across locked/idle windows.
+                val lastEventTs = sorted.lastOrNull()?.timestampMs
+                if (lastEventTs != null) {
+                    closeAllApps(lastEventTs)
+                    closeScreen(lastEventTs)
+                } else {
+                    activeApps.clear()
+                    screenStartMs = null
                 }
-            }
-            val currentScreenStart = screenStartMs
-            if (currentScreenStart != null) {
-                if (windowEndMs < currentScreenStart) {
-                    screenStartMs = windowEndMs
-                } else if (windowEndMs - currentScreenStart >= MIN_DURATION_MS) {
-                    emitSession(result, SCREEN_PACKAGE, "Screen", currentScreenStart, windowEndMs, "screen_on")
-                    screenStartMs = windowEndMs
+            } else {
+                for ((pkg, state) in activeApps) {
+                    if (windowEndMs < state.startMs) {
+                        state.startMs = windowEndMs
+                    } else if (windowEndMs - state.startMs >= MIN_DURATION_MS) {
+                        emitSession(result, pkg, labelResolver(pkg), state.startMs, windowEndMs, "foreground")
+                        state.startMs = windowEndMs
+                    }
+                }
+                val currentScreenStart = screenStartMs
+                if (currentScreenStart != null) {
+                    if (windowEndMs < currentScreenStart) {
+                        screenStartMs = windowEndMs
+                    } else if (windowEndMs - currentScreenStart >= MIN_DURATION_MS) {
+                        emitSession(result, SCREEN_PACKAGE, "Screen", currentScreenStart, windowEndMs, "screen_on")
+                        screenStartMs = windowEndMs
+                    }
                 }
             }
         }

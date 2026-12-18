@@ -8,6 +8,7 @@ const profileNameInput = document.getElementById('profileNameInput');
 const saveProfileBtn = document.getElementById('saveProfileBtn');
 const pairDeviceIdInput = document.getElementById('pairDeviceIdInput');
 const generateTokenBtn = document.getElementById('generateTokenBtn');
+const generateUnlockBtn = document.getElementById('generateUnlockBtn');
 const pairingTokenBox = document.getElementById('pairingTokenBox');
 
 let devicesCache = [];
@@ -331,6 +332,13 @@ function renderPairingAndTamper() {
       tdSeq.textContent = d.paired ? String(d.last_seq || 0) : '-';
       const tdAct = document.createElement('td');
       if (d.paired) {
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.textContent = 'Unlock QR';
+        unlockBtn.style.marginRight = '6px';
+        unlockBtn.addEventListener('click', () => generateUnlockQr(d.device_id));
+        tdAct.appendChild(unlockBtn);
+
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn-danger';
@@ -381,12 +389,53 @@ async function generatePairingToken() {
     const data = await res.json();
     syncErrorBanner();
     const exp = new Date(data.expires_at_ms).toLocaleTimeString();
+    let qrUri = `phonemon://pair?token=${encodeURIComponent(data.pairing_token)}`;
+    if (data.device_id) {
+      qrUri += `&device_id=${encodeURIComponent(data.device_id)}`;
+    }
+    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(qrUri, 196) : '';
     pairingTokenBox.innerHTML =
-      `<strong>One-Time Pairing Token (expires ${escapeHtml(exp)}):</strong><br>` +
-      `<span class="mono">${escapeHtml(data.pairing_token)}</span>`;
+      `<div class="qr-frame">${qrSvg}</div>` +
+      `<div class="token-meta">` +
+      `<p><strong>Scan in PhoneMon</strong> (expires ${escapeHtml(exp)}).</p>` +
+      `<p>Manual token fallback:</p>` +
+      `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
+      `</div>`;
     pairingTokenBox.hidden = false;
   } catch (err) {
     showError('The dashboard failed to generate a pairing token.');
+  }
+}
+
+async function generateUnlockQr(explicitDeviceId) {
+  const deviceId = typeof explicitDeviceId === 'string'
+    ? explicitDeviceId.trim()
+    : pairDeviceIdInput.value.trim();
+  try {
+    const res = await fetch('/api/v1/unlock/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      showError(errBody.error || `The dashboard failed to generate an unlock QR code (HTTP ${res.status}).`);
+      return;
+    }
+    const data = await res.json();
+    syncErrorBanner();
+    const exp = new Date(data.expires_at_ms).toLocaleTimeString();
+    const scope = data.device_id ? `device ${escapeHtml(data.device_id)}` : 'any paired device';
+    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(data.qr_uri, 212) : '';
+    pairingTokenBox.innerHTML =
+      `<div class="qr-frame">${qrSvg}</div>` +
+      `<div class="token-meta">` +
+      `<p><strong>Settings Unlock QR</strong> for ${scope} (expires ${escapeHtml(exp)}, 3-minute window).</p>` +
+      `<p>Scan this code in PhoneMon to unlock settings once. Reuse is blocked.</p>` +
+      `</div>`;
+    pairingTokenBox.hidden = false;
+  } catch (err) {
+    showError('The dashboard failed to generate an unlock QR code.');
   }
 }
 
@@ -554,6 +603,7 @@ function clearSummary() {
 function renderSummary(data) {
   document.getElementById('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
   document.getElementById('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
+  document.getElementById('foregroundListTotal').textContent = fmtDuration(data.total_foreground_ms);
   document.getElementById('metricPip').textContent = fmtDuration(data.total_pip_ms);
   document.getElementById('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
   document.getElementById('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
@@ -661,20 +711,16 @@ function renderSummary(data) {
 
   renderAxisLabels(axis, buckets);
 
-  renderTable('appTableWrap', data.app_totals, ['App', 'Package', 'Duration'], (r) => [
-    escapeHtml(r.app_label),
-    `<span class="mono">${escapeHtml(r.package_name)}</span>`,
-    fmtDuration(r.duration_ms)
-  ]);
+  renderAppTotalsTable('appTableWrap', data.app_totals);
   renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
-    escapeHtml(r.pip_app_label),
-    escapeHtml(r.under_app_label || 'Home / System'),
-    fmtDuration(r.duration_ms)
+    `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
+    `<div class="app-cell" title="${escapeHtml(r.under_package || 'Home / System')}"><div class="app-title">${escapeHtml(r.under_app_label || 'Home / System')}</div></div>`,
+    `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
   ]);
   renderTable('lockedTableWrap', data.locked_media_totals, ['Media App', 'Output', 'Duration'], (r) => [
-    escapeHtml(r.app_label),
+    `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
     escapeHtml(r.audio_output),
-    fmtDuration(r.duration_ms)
+    `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
   ]);
 
   const combined = [
@@ -707,6 +753,28 @@ function renderSummary(data) {
   ]);
 }
 
+function renderAppTotalsTable(targetId, rows) {
+  const wrap = document.getElementById(targetId);
+  if (!rows || rows.length === 0) {
+    wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+    return;
+  }
+  const trs = rows.map((r) => {
+    const label = escapeHtml(r.app_label || r.package_name);
+    const pkg = escapeHtml(r.package_name);
+    return (
+      `<tr>` +
+      `<td><div class="app-cell" title="${pkg}">` +
+      `<div class="app-title">${label}</div>` +
+      `<div class="app-pkg">${pkg}</div>` +
+      `</div></td>` +
+      `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
+      `</tr>`
+    );
+  }).join('');
+  wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
+}
+
 function renderTable(targetId, rows, headers, mapRow) {
   const wrap = document.getElementById(targetId);
   if (!rows || rows.length === 0) {
@@ -724,6 +792,7 @@ dateInput.addEventListener('change', loadTimeline);
 bucketSelect.addEventListener('change', loadTimeline);
 saveProfileBtn.addEventListener('click', saveProfile);
 generateTokenBtn.addEventListener('click', generatePairingToken);
+generateUnlockBtn.addEventListener('click', () => generateUnlockQr());
 refreshBtn.addEventListener('click', async () => {
   await loadDirectory();
   await loadTimeline();

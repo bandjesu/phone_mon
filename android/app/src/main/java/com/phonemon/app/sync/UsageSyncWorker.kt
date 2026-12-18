@@ -1,5 +1,6 @@
 package com.phonemon.app.sync
 
+import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -7,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.PowerManager
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -201,10 +203,15 @@ object SyncRunner {
                 )
             }
 
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val isScreenInteractive = (pm?.isInteractive == true) && (km?.isKeyguardLocked != true)
+
             val parsed = UsageEventParser.parseIncremental(
                 events = rawList,
                 windowEndMs = nowMs,
-                previousStateJson = config.usageCarryOverState
+                previousStateJson = config.usageCarryOverState,
+                isScreenInteractive = isScreenInteractive
             ) { pkg ->
                 PermissionHelper.resolveAppLabel(context, pkg)
             }
@@ -277,19 +284,22 @@ object SyncRunner {
                     val obj = JSONObject(body)
                     if (obj.optString("status") == "paired") {
                         val previousAlias = config.activeKeyAlias
-                        config.activeKeyAlias = candidateAlias
+                        val unlockPubB64 = obj.optString("unlock_public_key_spki_b64", "").trim()
+                        config.savePairingState(
+                            activeKeyAlias = candidateAlias,
+                            fingerprint = keyMaterial.fingerprintHex,
+                            hardwareBacked = keyMaterial.hardwareBacked,
+                            unlockPublicKeySpkiB64 = unlockPubB64
+                        )
                         aliasSwitched = true
-                        config.isPaired = true
-                        config.pairedKeyFingerprint = keyMaterial.fingerprintHex
-                        config.pairedHardwareBacked = keyMaterial.hardwareBacked
-                        config.resetSequenceNumber()
+                        (context.applicationContext as? PhoneMonApp)?.database?.reseal()
                         if (previousAlias != candidateAlias) {
                             deleteKeySafely(keyStore, previousAlias)
                         }
                         val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
                         Outcome(
                             true,
-                            "Paired ($hwLabel, fp=${keyMaterial.fingerprintHex}).",
+                            "Paired ($hwLabel, fp=${keyMaterial.fingerprintHex}). Settings are now locked.",
                             SyncOutcomeKind.SUCCESS
                         )
                     } else {
@@ -343,6 +353,7 @@ object SyncRunner {
                 val snippet = SyncProtocol.truncateStatus(body)
                 val msg = if (snippet.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $snippet"
                 if (resp.isSuccessful) {
+                    maybeCacheUnlockPublicKey(config, body)
                     Outcome(true, msg, SyncOutcomeKind.SUCCESS)
                 } else {
                     Outcome(false, msg, SyncProtocol.classifyHttpStatus(resp.code))
@@ -405,6 +416,7 @@ object SyncRunner {
             val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
 
             val db = (context.applicationContext as PhoneMonApp).database
+            db.verifyIntegrity()
             client = buildHttpClient(context)
             var totalApps = 0
             var totalPips = 0
@@ -418,6 +430,7 @@ object SyncRunner {
                 val pendingMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT)
                 val pendingHotspots = db.getPendingHotspotSessions(HOTSPOT_BATCH_LIMIT)
                 val pendingHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT)
+                val pendingAlerts = if (page == 0) config.getPendingIntegrityAlerts() else emptyList()
 
                 if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
                     pendingMedia.isEmpty() && pendingHotspots.isEmpty() && pendingHeartbeats.isEmpty()
@@ -435,7 +448,8 @@ object SyncRunner {
                     mediaSessions = pendingMedia,
                     heartbeat = pendingHeartbeats.lastOrNull(),
                     heartbeats = pendingHeartbeats,
-                    hotspotSessions = pendingHotspots
+                    hotspotSessions = pendingHotspots,
+                    integrityAlerts = pendingAlerts
                 )
 
                 val jsonBytes = batch.toJsonString().toByteArray(Charsets.UTF_8)
@@ -447,14 +461,20 @@ object SyncRunner {
                     attachSignedHeaders(reqBuilder, "POST", reportUrl, deviceId, jsonBytes, config)
                 }
 
+                var responseBody = ""
                 val eval = client.newCall(reqBuilder.build()).execute().use { resp ->
-                    val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
-                    SyncProtocol.evaluateReportResponse(resp.code, body)
+                    responseBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                    SyncProtocol.evaluateReportResponse(resp.code, responseBody)
                 }
 
                 if (eval.kind != SyncOutcomeKind.SUCCESS) {
                     config.lastSyncStatus = SyncProtocol.truncateStatus(eval.message)
                     return Outcome(false, eval.message, eval.kind)
+                }
+
+                maybeCacheUnlockPublicKey(config, responseBody)
+                if (pendingAlerts.isNotEmpty()) {
+                    config.clearPendingIntegrityAlerts(pendingAlerts)
                 }
 
                 db.markSyncedAndPrune(
@@ -546,6 +566,20 @@ object SyncRunner {
             )
         } finally {
             snapshot.clear()
+        }
+    }
+
+    private fun maybeCacheUnlockPublicKey(config: AppConfig, rawBody: String) {
+        if (!config.isPaired || config.unlockPublicKeySpkiB64.isNotBlank() || rawBody.isBlank()) {
+            return
+        }
+        try {
+            val unlockPub = JSONObject(rawBody).optString("unlock_public_key_spki_b64", "").trim()
+            if (unlockPub.isNotEmpty()) {
+                config.unlockPublicKeySpkiB64 = unlockPub
+            }
+        } catch (_: Exception) {
+            // Ignore non-JSON or missing unlock key fields on older servers.
         }
     }
 

@@ -417,4 +417,41 @@ class UsageEventParserTest {
         val three = sessions.first { it.packageName == "com.app.three" }
         assertEquals(20_000L, three.endMs - three.startMs)
     }
+
+    @Test
+    fun keyguardShownClosesScreenOnAndNonInteractiveSyncClearsStuckCarryOver() {
+        // 1. KEYGUARD_SHOWN must close screen_on immediately so locked time is not counted.
+        val lockEvents = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+            UsageEventParser.RawUsageEvent(base + 2_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+            UsageEventParser.RawUsageEvent(base + 60_000L, "android", UsageEventParser.EVENT_KEYGUARD_SHOWN)
+        )
+        val afterLock = UsageEventParser.parseIncremental(lockEvents, base + 900_000L, previousStateJson = null)
+        val screen = afterLock.sessions.first { it.category == "screen_on" }
+        assertEquals(60_000L, screen.endMs - screen.startMs)
+
+        // 2. If SCREEN_NON_INTERACTIVE was missed, a sync while screen is off/locked clears carry-over without inflating screen_on.
+        val openWindow = UsageEventParser.parseIncremental(
+            events = listOf(UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE)),
+            windowEndMs = base + 60_000L,
+            previousStateJson = null,
+            isScreenInteractive = true
+        )
+        val lockedSync = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = base + 960_000L,
+            previousStateJson = openWindow.nextStateJson,
+            isScreenInteractive = false
+        )
+        assertTrue(lockedSync.sessions.isEmpty())
+
+        // Subsequent sync also stays clean (carry-over was cleared).
+        val nextSync = UsageEventParser.parseIncremental(
+            events = emptyList(),
+            windowEndMs = base + 1_860_000L,
+            previousStateJson = lockedSync.nextStateJson,
+            isScreenInteractive = true
+        )
+        assertTrue(nextSync.sessions.isEmpty())
+    }
 }

@@ -30,6 +30,7 @@ const (
 
 	pairingTokenTTLMs = 10 * 60 * 1000
 	maxPairBodyBytes  = 64 * 1024
+	unlockKeyID       = "unlock_v1"
 )
 
 // Config holds HTTP handler dependencies and routing options.
@@ -63,6 +64,7 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc("/api/v1/devices/profile", handleAssignDeviceProfile(cfg.Store))
 	mux.HandleFunc("/api/v1/devices/pairing", handleRevokeDevicePairing(cfg.Store))
 	mux.HandleFunc("/api/v1/pairing/start", handleStartPairing(cfg.Store, cfg.Now))
+	mux.HandleFunc("/api/v1/unlock/start", handleStartUnlock(cfg.Store, cfg.Now))
 	mux.HandleFunc("/api/v1/tamper", handleListTamperEvents(cfg.Store))
 	mux.HandleFunc("/api/v1/profiles", handleProfiles(cfg.Store, cfg.Now))
 	mux.HandleFunc("/api/v1/timeline", handleTimeline(cfg.Store))
@@ -139,11 +141,17 @@ func handleIngestPing(
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"status":          "ok",
 			"client_cert_cn":  cn,
 			"paired_verified": pairedVerified,
-		})
+		}
+		if pairedVerified && store != nil {
+			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
+				resp["unlock_public_key_spki_b64"] = unlockPubB64
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -256,11 +264,17 @@ func handleIngestPair(
 			return
 		}
 
+		unlockPubB64, err := getUnlockPublicKeyB64(r, store, now)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load unlock key")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":          "paired",
-			"device_id":       req.DeviceID,
-			"key_fingerprint": fingerprint,
-			"hardware_backed": req.HardwareBacked,
+			"status":                     "paired",
+			"device_id":                  req.DeviceID,
+			"key_fingerprint":            fingerprint,
+			"hardware_backed":            req.HardwareBacked,
+			"unlock_public_key_spki_b64": unlockPubB64,
 		})
 	}
 }
@@ -362,14 +376,23 @@ func handleIngestReport(
 			writeJSONError(w, http.StatusInternalServerError, "server failed to store the report batch")
 			return
 		}
+		for _, alert := range batch.IntegrityAlerts {
+			recordTamperBestEffort(r, store, batch.DeviceID, "db_integrity_tampered", strings.TrimSpace(alert), nowMs)
+		}
 		status := "accepted"
 		if !inserted {
 			status = "duplicate"
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"status":   status,
 			"batch_id": batch.BatchID,
-		})
+		}
+		if needSig {
+			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
+				resp["unlock_public_key_spki_b64"] = unlockPubB64
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -487,6 +510,90 @@ func handleStartPairing(store storage.Store, now func() time.Time) http.HandlerF
 			"pairing_token": plain,
 			"device_id":     req.DeviceID,
 			"expires_at_ms": expiresAtMs,
+		})
+	}
+}
+
+func getUnlockPublicKeyB64(r *http.Request, store storage.Store, now func() time.Time) (string, error) {
+	if store == nil {
+		return "", nil
+	}
+	_, pubDER, err := store.GetOrCreateServerKey(
+		r.Context(),
+		unlockKeyID,
+		now().UnixMilli(),
+		deviceauth.GenerateECDSAP256KeyPair,
+	)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(pubDER), nil
+}
+
+func handleStartUnlock(store storage.Store, now func() time.Time) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		var req struct {
+			DeviceID string `json:"device_id"`
+		}
+		if r.ContentLength != 0 {
+			if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+				writeJSONError(w, status, msg)
+				return
+			}
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		if req.DeviceID != "" && !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		nowMs := now().UnixMilli()
+		privDER, _, err := store.GetOrCreateServerKey(
+			r.Context(),
+			unlockKeyID,
+			nowMs,
+			deviceauth.GenerateECDSAP256KeyPair,
+		)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load unlock key")
+			return
+		}
+		privKey, err := deviceauth.ParseECDSAP256PrivateKey(privDER)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "stored unlock key is invalid")
+			return
+		}
+		nonce, err := deviceauth.GenerateUnlockNonce()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to generate unlock nonce")
+			return
+		}
+		payload := deviceauth.CanonicalUnlockPayload(req.DeviceID, nowMs, nonce)
+		sigDER, err := deviceauth.SignPayload(privKey, payload)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to sign unlock code")
+			return
+		}
+		sigB64u := base64.RawURLEncoding.EncodeToString(sigDER)
+		qrURI := "phonemon://unlock?ts=" + strconv.FormatInt(nowMs, 10) +
+			"&nonce=" + url.QueryEscape(nonce) +
+			"&sig=" + url.QueryEscape(sigB64u)
+		if req.DeviceID != "" {
+			qrURI += "&device_id=" + url.QueryEscape(req.DeviceID)
+		}
+		expiresAtMs := nowMs + deviceauth.UnlockWindowMs
+		writeJSON(w, http.StatusOK, map[string]any{
+			"device_id":      req.DeviceID,
+			"issued_at_ms":   nowMs,
+			"expires_at_ms":  expiresAtMs,
+			"window_ms":      deviceauth.UnlockWindowMs,
+			"nonce":          nonce,
+			"signature_b64u": sigB64u,
+			"qr_uri":         qrURI,
 		})
 	}
 }

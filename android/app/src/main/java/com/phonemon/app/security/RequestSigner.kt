@@ -65,4 +65,13 @@ object RequestSigner {
     }
 
     fun encodeBase64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+    fun decodeBase64(encoded: String): ByteArray = Base64.getDecoder().decode(encoded.trim())
+
+    fun decodeBase64Url(encoded: String): ByteArray = Base64.getUrlDecoder().decode(encoded.trim())
+
+    fun parseEcPublicKeySpki(spkiDer: ByteArray): PublicKey {
+        val spec = java.security.spec.X509EncodedKeySpec(spkiDer)
+        return java.security.KeyFactory.getInstance("EC").generatePublic(spec)
+    }
 }

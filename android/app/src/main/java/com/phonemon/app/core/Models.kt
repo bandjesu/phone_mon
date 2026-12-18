@@ -75,7 +75,8 @@ data class ReportBatchPayload(
     val mediaSessions: List<MediaSessionRecord>,
     val heartbeat: HeartbeatRecord?,
     val heartbeats: List<HeartbeatRecord> = emptyList(),
-    val hotspotSessions: List<HotspotSessionRecord> = emptyList()
+    val hotspotSessions: List<HotspotSessionRecord> = emptyList(),
+    val integrityAlerts: List<String> = emptyList()
 ) {
     fun toJsonString(): String {
         val root = JSONObject()
@@ -152,6 +153,13 @@ data class ReportBatchPayload(
                 hbArr.put(hb.toJsonObject())
             }
             root.put("heartbeats", hbArr)
+        }
+        if (integrityAlerts.isNotEmpty()) {
+            val alertArr = JSONArray()
+            for (alert in integrityAlerts) {
+                alertArr.put(alert)
+            }
+            root.put("integrity_alerts", alertArr)
         }
         return root.toString()
     }

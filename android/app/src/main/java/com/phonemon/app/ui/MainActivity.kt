@@ -2,18 +2,29 @@ package com.phonemon.app.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Button
+import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.R
 import com.phonemon.app.security.ClientCertStore
+import com.phonemon.app.security.PairingQrParser
+import com.phonemon.app.security.UnlockQrVerifier
 import com.phonemon.app.service.PermissionHelper
 import com.phonemon.app.storage.AppConfig
 import com.phonemon.app.storage.ConfigValidator
@@ -21,8 +32,8 @@ import com.phonemon.app.sync.SyncProtocol
 import com.phonemon.app.sync.SyncRunner
 import com.phonemon.app.sync.SyncScheduler
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : AppCompatActivity() {
     private lateinit var config: AppConfig
@@ -33,6 +44,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtCertStatus: TextView
     private lateinit var txtPairingStatus: TextView
     private lateinit var txtResult: TextView
+    private lateinit var cardSettingsLock: MaterialCardView
+    private lateinit var txtLockStatus: TextView
+    private lateinit var btnUnlockQr: MaterialButton
+    private lateinit var btnLockSettings: MaterialButton
     private lateinit var editIngestUrl: EditText
     private lateinit var editDeviceId: EditText
     private lateinit var editDeviceLabel: EditText
@@ -40,9 +55,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var editP12Password: EditText
     private lateinit var editPairingToken: EditText
     private lateinit var checkWifiOnly: CheckBox
-    private lateinit var btnPairDevice: Button
-    private lateinit var btnTestConnection: Button
-    private lateinit var btnSyncNow: Button
+    private lateinit var btnUsageAccess: MaterialButton
+    private lateinit var btnNotificationAccess: MaterialButton
+    private lateinit var btnAccessibility: MaterialButton
+    private lateinit var btnBatteryOpt: MaterialButton
+    private lateinit var btnSaveConfig: MaterialButton
+    private lateinit var btnImportP12: MaterialButton
+    private lateinit var btnImportCa: MaterialButton
+    private lateinit var btnClearCerts: MaterialButton
+    private lateinit var btnScanQr: MaterialButton
+    private lateinit var btnPairDevice: MaterialButton
+    private lateinit var btnTestConnection: MaterialButton
+    private lateinit var btnSyncNow: MaterialButton
+
+    private var unlockedUntilMs: Long = 0L
+    private var networkBusy: Boolean = false
 
     private val pickP12 = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importP12(uri)
@@ -52,9 +79,72 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) importCa(uri)
     }
 
+    private val scanQrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        if (isSettingsLocked()) {
+            txtResult.text = "Settings are locked. Scan an unlock QR code first."
+            return@registerForActivityResult
+        }
+        val parsed = PairingQrParser.parse(raw)
+        if (parsed == null) {
+            txtResult.text = "Scanned QR code is not a valid PhoneMon pairing code."
+            return@registerForActivityResult
+        }
+        editPairingToken.setText(parsed.token)
+        if (!parsed.deviceId.isNullOrBlank()) {
+            val devCheck = ConfigValidator.validateDeviceId(parsed.deviceId)
+            if (devCheck is ConfigValidator.ValidationResult.Valid) {
+                config.deviceId = devCheck.normalized
+                editDeviceId.setText(devCheck.normalized)
+            }
+        }
+        startPairing(parsed.token)
+    }
+
+    private val scanUnlockQrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        val nowMs = System.currentTimeMillis()
+        val verifyResult = UnlockQrVerifier.verify(
+            rawQr = raw,
+            expectedDeviceId = config.deviceId,
+            unlockPublicKeySpkiB64 = config.unlockPublicKeySpkiB64,
+            nowMs = nowMs,
+            isNonceUsed = { nonce -> config.isUnlockNonceUsed(nonce) }
+        )
+        when (verifyResult) {
+            is UnlockQrVerifier.VerifyResult.Valid -> {
+                config.recordUsedUnlockNonce(verifyResult.nonce, verifyResult.issuedAtMs, nowMs)
+                unlockedUntilMs = nowMs + UNLOCK_SESSION_MS
+                txtResult.text = "Settings unlocked for this session."
+                applyLockUiState()
+            }
+            is UnlockQrVerifier.VerifyResult.Rejected -> {
+                txtResult.text = verifyResult.reason
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        val rootScroll = findViewById<ScrollView>(R.id.rootScrollView)
+        val basePaddingLeft = rootScroll.paddingLeft
+        val basePaddingTop = rootScroll.paddingTop
+        val basePaddingRight = rootScroll.paddingRight
+        val basePaddingBottom = rootScroll.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { view, insets ->
+            val barsAndIme = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(
+                basePaddingLeft + barsAndIme.left,
+                basePaddingTop + barsAndIme.top,
+                basePaddingRight + barsAndIme.right,
+                basePaddingBottom + barsAndIme.bottom
+            )
+            insets
+        }
 
         config = AppConfig(this)
         certStore = ClientCertStore(this)
@@ -63,6 +153,10 @@ class MainActivity : AppCompatActivity() {
         txtCertStatus = findViewById(R.id.txtCertStatus)
         txtPairingStatus = findViewById(R.id.txtPairingStatus)
         txtResult = findViewById(R.id.txtResult)
+        cardSettingsLock = findViewById(R.id.cardSettingsLock)
+        txtLockStatus = findViewById(R.id.txtLockStatus)
+        btnUnlockQr = findViewById(R.id.btnUnlockQr)
+        btnLockSettings = findViewById(R.id.btnLockSettings)
         editIngestUrl = findViewById(R.id.editIngestUrl)
         editDeviceId = findViewById(R.id.editDeviceId)
         editDeviceLabel = findViewById(R.id.editDeviceLabel)
@@ -70,9 +164,33 @@ class MainActivity : AppCompatActivity() {
         editP12Password = findViewById(R.id.editP12Password)
         editPairingToken = findViewById(R.id.editPairingToken)
         checkWifiOnly = findViewById(R.id.checkWifiOnly)
+        btnUsageAccess = findViewById(R.id.btnUsageAccess)
+        btnNotificationAccess = findViewById(R.id.btnNotificationAccess)
+        btnAccessibility = findViewById(R.id.btnAccessibility)
+        btnBatteryOpt = findViewById(R.id.btnBatteryOpt)
+        btnSaveConfig = findViewById(R.id.btnSaveConfig)
+        btnImportP12 = findViewById(R.id.btnImportP12)
+        btnImportCa = findViewById(R.id.btnImportCa)
+        btnClearCerts = findViewById(R.id.btnClearCerts)
+        btnScanQr = findViewById(R.id.btnScanQr)
         btnPairDevice = findViewById(R.id.btnPairDevice)
         btnTestConnection = findViewById(R.id.btnTestConnection)
         btnSyncNow = findViewById(R.id.btnSyncNow)
+
+        btnUnlockQr.setOnClickListener {
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("Scan the 3-minute PhoneMon unlock QR code on the dashboard")
+                setBeepEnabled(false)
+                setOrientationLocked(false)
+            }
+            scanUnlockQrLauncher.launch(options)
+        }
+        btnLockSettings.setOnClickListener {
+            unlockedUntilMs = 0L
+            txtResult.text = "Settings locked."
+            applyLockUiState()
+        }
 
         editIngestUrl.setText(config.ingestBaseUrl)
         editDeviceId.setText(config.deviceId)
@@ -80,74 +198,65 @@ class MainActivity : AppCompatActivity() {
         editReportInterval.setText(config.reportIntervalMinutes.toString())
         checkWifiOnly.isChecked = config.wifiOnly
 
-        findViewById<Button>(R.id.btnUsageAccess).setOnClickListener {
+        btnUsageAccess.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
-                "Cannot open Usage Access settings on this device."
+                "Usage Access settings screen is not available on this device."
             )
         }
-        findViewById<Button>(R.id.btnNotificationAccess).setOnClickListener {
+        btnNotificationAccess.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
-                "Cannot open Notification Access settings on this device."
+                "Notification Access settings screen is not available on this device."
             )
         }
-        findViewById<Button>(R.id.btnAccessibility).setOnClickListener {
+        btnAccessibility.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                "Cannot open Accessibility settings on this device."
+                "Accessibility settings screen is not available on this device."
             )
         }
-        findViewById<Button>(R.id.btnBatteryOpt).setOnClickListener {
+        btnBatteryOpt.setOnClickListener {
             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:$packageName")
             }
             openSettings(
                 intent,
-                "Cannot open battery optimization settings on this device."
+                "Battery optimization settings screen is not available on this device."
             )
         }
 
-        findViewById<Button>(R.id.btnSaveConfig).setOnClickListener {
-            val urlValidation = ConfigValidator.validateIngestBaseUrl(editIngestUrl.text.toString())
-            if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
-                txtResult.text = urlValidation.reason
+        btnSaveConfig.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
                 return@setOnClickListener
             }
-            val deviceIdValidation = ConfigValidator.validateDeviceId(editDeviceId.text.toString())
-            if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
-                txtResult.text = deviceIdValidation.reason
+            if (!persistFormSettings()) {
                 return@setOnClickListener
             }
-            val intervalValidation = ConfigValidator.validateReportIntervalMinutes(editReportInterval.text.toString())
-            if (intervalValidation is ConfigValidator.ValidationResult.Invalid) {
-                txtResult.text = intervalValidation.reason
-                return@setOnClickListener
-            }
-
-            val normalizedUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
-            val normalizedDeviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
-            val normalizedInterval = (intervalValidation as ConfigValidator.ValidationResult.Valid).normalized.toInt()
-
-            config.ingestBaseUrl = normalizedUrl
-            config.deviceId = normalizedDeviceId
-            config.deviceLabel = editDeviceLabel.text.toString()
-            config.reportIntervalMinutes = normalizedInterval
-            config.wifiOnly = checkWifiOnly.isChecked
-            editIngestUrl.setText(normalizedUrl)
-            editDeviceId.setText(normalizedDeviceId)
-            editReportInterval.setText(normalizedInterval.toString())
             SyncScheduler.ensureScheduled(this)
-            txtResult.text = "Saved settings."
+            txtResult.text = "Settings saved persistently."
         }
 
-        findViewById<Button>(R.id.btnImportP12).setOnClickListener {
+        btnImportP12.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                return@setOnClickListener
+            }
             pickP12.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*"))
         }
-        findViewById<Button>(R.id.btnImportCa).setOnClickListener {
+        btnImportCa.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                return@setOnClickListener
+            }
             pickCa.launch(arrayOf("application/x-x509-ca-cert", "application/x-pem-file", "*/*"))
         }
-        findViewById<Button>(R.id.btnClearCerts).setOnClickListener {
+        btnClearCerts.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                return@setOnClickListener
+            }
             txtResult.text = "Deleting saved certificates..."
             ioExecutor.execute {
                 val message = try {
@@ -164,21 +273,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnPairDevice.setOnClickListener {
-            val token = editPairingToken.text.toString()
-            setNetworkButtonsEnabled(false)
-            txtResult.text = "Generating hardware key and pairing..."
-            ioExecutor.execute {
-                val res = SyncRunner.pairDevice(applicationContext, token)
-                runIfActive {
-                    if (res.success) {
-                        editPairingToken.setText("")
-                    }
-                    txtResult.text = res.message
-                    setNetworkButtonsEnabled(true)
-                    refreshStatus()
-                }
+        btnScanQr.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                return@setOnClickListener
             }
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("Scan the PhoneMon pairing QR code on the dashboard")
+                setBeepEnabled(false)
+                setOrientationLocked(false)
+            }
+            scanQrLauncher.launch(options)
+        }
+
+        btnPairDevice.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                return@setOnClickListener
+            }
+            startPairing(editPairingToken.text.toString())
         }
 
         btnTestConnection.setOnClickListener {
@@ -195,7 +309,7 @@ class MainActivity : AppCompatActivity() {
 
         btnSyncNow.setOnClickListener {
             setNetworkButtonsEnabled(false)
-            txtResult.text = "Collecting and uploading sessions..."
+            txtResult.text = "Collecting and uploading..."
             ioExecutor.execute {
                 val res = SyncRunner.syncOnce(applicationContext)
                 runIfActive {
@@ -209,91 +323,191 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyLockUiState()
         refreshStatus()
     }
 
     override fun onDestroy() {
-        ioExecutor.shutdown()
+        unlockedUntilMs = 0L
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun openSettings(intent: Intent, fallbackMessage: String) {
-        try {
-            startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
-            // Some device builds omit specific Settings screens. Report the status instead of crashing.
-            txtResult.text = fallbackMessage
+    private fun isSettingsLocked(): Boolean {
+        if (!config.isPaired) return false
+        return System.currentTimeMillis() >= unlockedUntilMs
+    }
+
+    private fun applyLockUiState() {
+        val paired = config.isPaired
+        val locked = isSettingsLocked()
+        cardSettingsLock.visibility = if (paired) View.VISIBLE else View.GONE
+        if (paired) {
+            if (locked) {
+                txtLockStatus.text =
+                    "Settings are locked because this device is paired. Scan a 3-minute unlock QR code from the dashboard to edit settings."
+                btnUnlockQr.visibility = View.VISIBLE
+                btnLockSettings.visibility = View.GONE
+            } else {
+                txtLockStatus.text = "Settings unlocked for this session. Tap Lock Settings Now when finished."
+                btnUnlockQr.visibility = View.GONE
+                btnLockSettings.visibility = View.VISIBLE
+            }
         }
+
+        val editable = !locked
+        editIngestUrl.isEnabled = editable
+        editDeviceId.isEnabled = editable
+        editDeviceLabel.isEnabled = editable
+        editReportInterval.isEnabled = editable
+        checkWifiOnly.isEnabled = editable
+        btnSaveConfig.isEnabled = editable
+        editP12Password.isEnabled = editable
+        btnImportP12.isEnabled = editable
+        btnImportCa.isEnabled = editable
+        btnClearCerts.isEnabled = editable
+        editPairingToken.isEnabled = editable
+        btnScanQr.isEnabled = editable && !networkBusy
+        btnPairDevice.isEnabled = editable && !networkBusy
+        btnTestConnection.isEnabled = !networkBusy
+        btnSyncNow.isEnabled = !networkBusy
     }
 
-    private fun setNetworkButtonsEnabled(enabled: Boolean) {
-        btnPairDevice.isEnabled = enabled
-        btnTestConnection.isEnabled = enabled
-        btnSyncNow.isEnabled = enabled
+    private fun persistFormSettings(): Boolean {
+        val urlValidation = ConfigValidator.validateIngestBaseUrl(editIngestUrl.text.toString())
+        if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
+            txtResult.text = urlValidation.reason
+            return false
+        }
+        val deviceIdValidation = ConfigValidator.validateDeviceId(editDeviceId.text.toString())
+        if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
+            txtResult.text = deviceIdValidation.reason
+            return false
+        }
+        val intervalValidation = ConfigValidator.validateReportIntervalMinutes(editReportInterval.text.toString())
+        if (intervalValidation is ConfigValidator.ValidationResult.Invalid) {
+            txtResult.text = intervalValidation.reason
+            return false
+        }
+
+        val normalizedUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
+        val normalizedDeviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
+        val normalizedInterval = (intervalValidation as ConfigValidator.ValidationResult.Valid).normalized.toInt()
+
+        config.saveServerSettings(
+            ingestBaseUrl = normalizedUrl,
+            deviceId = normalizedDeviceId,
+            deviceLabel = editDeviceLabel.text.toString(),
+            reportIntervalMinutes = normalizedInterval,
+            wifiOnly = checkWifiOnly.isChecked
+        )
+        editIngestUrl.setText(normalizedUrl)
+        editDeviceId.setText(normalizedDeviceId)
+        editReportInterval.setText(normalizedInterval.toString())
+        return true
     }
 
-    private fun runIfActive(block: () -> Unit) {
-        runOnUiThread {
-            if (!isFinishing && !isDestroyed) {
-                block()
+    private fun startPairing(token: String) {
+        if (!persistFormSettings()) {
+            return
+        }
+        setNetworkButtonsEnabled(false)
+        txtResult.text = "Generating hardware key and pairing..."
+        ioExecutor.execute {
+            val res = SyncRunner.pairDevice(applicationContext, token)
+            runIfActive {
+                if (res.success) {
+                    editPairingToken.setText("")
+                    unlockedUntilMs = 0L
+                }
+                txtResult.text = res.message
+                setNetworkButtonsEnabled(true)
+                applyLockUiState()
+                refreshStatus()
             }
         }
     }
 
-    private fun readBoundedUriBytes(uri: Uri, maxBytes: Int = MAX_IMPORT_BYTES): ByteArray {
-        val stream = contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Cannot open the selected file.")
-        stream.use { input ->
+    private fun openSettings(intent: Intent, unavailableMessage: String) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            // OEM builds can omit optional Settings intents; show guidance instead of crashing.
+            txtResult.text = unavailableMessage
+        }
+    }
+
+    private fun setNetworkButtonsEnabled(enabled: Boolean) {
+        networkBusy = !enabled
+        applyLockUiState()
+    }
+
+    private fun runIfActive(action: () -> Unit) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                action()
+            }
+        }
+    }
+
+    private fun stylePermissionButton(button: MaterialButton, label: String, granted: Boolean) {
+        if (granted) {
+            button.text = "Granted: $label"
+            button.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#14532D"))
+            button.setTextColor(Color.parseColor("#DCFCE7"))
+            button.strokeColor = ColorStateList.valueOf(Color.parseColor("#22C55E"))
+        } else {
+            button.text = "Grant $label (Required)"
+            button.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            button.setTextColor(Color.parseColor("#F8FAFC"))
+            button.strokeColor = ColorStateList.valueOf(Color.parseColor("#475569"))
+        }
+    }
+
+    private fun readBoundedUriBytes(uri: Uri): ByteArray {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IOException("Cannot read selected file.")
+        input.use { stream ->
             val out = ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
+            val buf = ByteArray(8192)
             var total = 0
             while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
+                val read = stream.read(buf)
+                if (read == -1) break
                 total += read
-                if (total > maxBytes) {
-                    throw IllegalArgumentException("Selected file exceeds the 256 KiB limit.")
+                if (total > MAX_IMPORT_BYTES) {
+                    throw IOException("Selected file exceeds the 256 KiB size limit.")
                 }
-                out.write(buffer, 0, read)
+                out.write(buf, 0, read)
             }
             return out.toByteArray()
         }
     }
 
     private fun importP12(uri: Uri) {
-        val editable = editP12Password.text
-        val pass = if (editable != null) {
-            CharArray(editable.length).also { editable.getChars(0, editable.length, it, 0) }
-        } else {
-            CharArray(0)
-        }
+        val passChars = editP12Password.text.toString().toCharArray()
         txtResult.text = "Importing client certificate..."
-        try {
-            ioExecutor.execute {
-                val resultMessage = try {
-                    val bytes = readBoundedUriBytes(uri)
-                    certStore.saveClientCertificate(bytes, pass)
-                    null
-                } catch (e: Exception) {
-                    SyncProtocol.truncateStatus(
-                        "Cannot import client certificate: ${e.message ?: e.javaClass.simpleName}"
-                    )
-                } finally {
-                    pass.fill('\u0000')
-                }
-                runIfActive {
-                    if (resultMessage == null) {
-                        editP12Password.setText("")
-                        txtResult.text = "Imported client certificate."
-                    } else {
-                        txtResult.text = resultMessage
-                    }
-                    refreshStatus()
-                }
+        ioExecutor.execute {
+            val resultMessage = try {
+                val bytes = readBoundedUriBytes(uri)
+                certStore.saveClientCertificate(bytes, passChars)
+                null
+            } catch (e: Exception) {
+                SyncProtocol.truncateStatus(
+                    "Cannot import client certificate: ${e.message ?: e.javaClass.simpleName}"
+                )
+            } finally {
+                passChars.fill('\u0000')
             }
-        } catch (_: RejectedExecutionException) {
-            // Clear the copied password if the activity already started shutting down its executor.
-            pass.fill('\u0000')
+            runIfActive {
+                if (resultMessage == null) {
+                    editP12Password.setText("")
+                    txtResult.text = "Client certificate imported."
+                } else {
+                    txtResult.text = resultMessage
+                }
+                refreshStatus()
+            }
         }
     }
 
@@ -303,7 +517,7 @@ class MainActivity : AppCompatActivity() {
             val resultMessage = try {
                 val bytes = readBoundedUriBytes(uri)
                 certStore.saveCustomCa(bytes)
-                "Imported custom CA certificate."
+                "Custom CA certificate imported."
             } catch (e: Exception) {
                 SyncProtocol.truncateStatus(
                     "Cannot import custom CA: ${e.message ?: e.javaClass.simpleName}"
@@ -328,14 +542,12 @@ class MainActivity : AppCompatActivity() {
             val hasClientCert = certStore.hasClientCertificate()
             val hasCustomCa = certStore.hasCustomCa()
 
-            fun mark(ok: Boolean) = if (ok) "OK" else "MISSING"
+            val grantedCount = listOf(usage, notif, access, batt).count { it }
+            val integrityStatus = config.lastIntegrityStatus
             val summaryText =
-                "Usage Access: ${mark(usage)}\n" +
-                "Notification Access: ${mark(notif)}\n" +
-                "Accessibility (PiP): ${mark(access)}\n" +
-                "Battery Optimization Ignored: ${mark(batt)}\n" +
-                "Pending sessions: $pending\n" +
-                "Last sync: $lastStatus"
+                "Permissions: $grantedCount / 4 granted  •  Pending queue: $pending\n" +
+                "Last sync: $lastStatus\n" +
+                "DB integrity: $integrityStatus"
             val certText =
                 "Client certificate (.p12): ${if (hasClientCert) "Loaded" else "None"}\n" +
                 "Custom CA (.pem): ${if (hasCustomCa) "Loaded" else "System CAs only"}"
@@ -347,14 +559,20 @@ class MainActivity : AppCompatActivity() {
             }
 
             runIfActive {
+                stylePermissionButton(btnUsageAccess, "Usage Access", usage)
+                stylePermissionButton(btnNotificationAccess, "Notification Access", notif)
+                stylePermissionButton(btnAccessibility, "Accessibility (PiP)", access)
+                stylePermissionButton(btnBatteryOpt, "Ignore Battery Opt", batt)
                 txtStatusSummary.text = summaryText
                 txtCertStatus.text = certText
                 txtPairingStatus.text = pairText
+                applyLockUiState()
             }
         }
     }
 
     companion object {
         private const val MAX_IMPORT_BYTES = 256 * 1024
+        private const val UNLOCK_SESSION_MS = 10L * 60L * 1000L
     }
 }

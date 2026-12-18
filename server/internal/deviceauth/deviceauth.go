@@ -18,6 +18,76 @@ import (
 // MaxClockSkewMs bounds how far a signed request timestamp may differ from server time.
 const MaxClockSkewMs = 10 * 60 * 1000
 
+// UnlockWindowMs bounds how long a generated settings-unlock QR code remains valid (3 minutes).
+const UnlockWindowMs = 3 * 60 * 1000
+
+// GenerateECDSAP256KeyPair creates a new ECDSA P-256 key pair encoded as PKCS#8 and SPKI DER.
+func GenerateECDSAP256KeyPair() ([]byte, []byte, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate P-256 key: %w", err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal private key: %w", err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal public key: %w", err)
+	}
+	return privDER, pubDER, nil
+}
+
+// ParseECDSAP256PrivateKey decodes a PKCS#8 DER private key and requires the P-256 curve.
+func ParseECDSAP256PrivateKey(pkcs8DER []byte) (*ecdsa.PrivateKey, error) {
+	parsed, err := x509.ParsePKCS8PrivateKey(pkcs8DER)
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	priv, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("private key must use ECDSA")
+	}
+	if priv.Curve != elliptic.P256() {
+		return nil, errors.New("private key must use curve P-256")
+	}
+	return priv, nil
+}
+
+// GenerateUnlockNonce creates a 128-bit random base64url nonce for one unlock QR code.
+func GenerateUnlockNonce() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("read random bytes: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// CanonicalUnlockPayload builds the exact byte sequence signed for a settings-unlock QR code.
+func CanonicalUnlockPayload(deviceID string, issuedAtMs int64, nonce string) []byte {
+	var b strings.Builder
+	b.WriteString("unlock-v1\n")
+	b.WriteString(strings.TrimSpace(deviceID))
+	b.WriteByte('\n')
+	b.WriteString(strconv.FormatInt(issuedAtMs, 10))
+	b.WriteByte('\n')
+	b.WriteString(strings.TrimSpace(nonce))
+	return []byte(b.String())
+}
+
+// SignPayload creates an ASN.1 DER ECDSA-SHA256 signature over payload.
+func SignPayload(priv *ecdsa.PrivateKey, payload []byte) ([]byte, error) {
+	if priv == nil {
+		return nil, errors.New("private key is required")
+	}
+	digest := sha256.Sum256(payload)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		return nil, fmt.Errorf("sign payload: %w", err)
+	}
+	return sig, nil
+}
+
 // GeneratePairingToken creates a 256-bit random base64url token and its SHA-256 hex digest.
 func GeneratePairingToken() (string, string, error) {
 	raw := make([]byte, 32)

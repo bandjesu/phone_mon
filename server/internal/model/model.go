@@ -12,6 +12,7 @@ const (
 	MaxBatchBytes          = 4 * 1024 * 1024
 	MaxSessionsPerReport   = 20000
 	MaxHeartbeatsPerReport = 5000
+	MaxIntegrityAlerts     = 16
 	MaxSessionDurationMs   = 24 * 60 * 60 * 1000
 )
 
@@ -29,6 +30,7 @@ type ReportBatch struct {
 	HotspotSessions []HotspotSession `json:"hotspot_sessions,omitempty"`
 	Heartbeat       *Heartbeat       `json:"heartbeat,omitempty"`
 	Heartbeats      []Heartbeat      `json:"heartbeats,omitempty"`
+	IntegrityAlerts []string         `json:"integrity_alerts,omitempty"`
 }
 
 // AppSession records one foreground app or screen-active interval.
@@ -242,6 +244,14 @@ func (b *ReportBatch) Validate() error {
 	total := len(b.AppSessions) + len(b.PipSessions) + len(b.MediaSessions) + len(b.HotspotSessions)
 	if total > MaxSessionsPerReport {
 		return fmt.Errorf("report contains %d sessions, which exceeds limit %d", total, MaxSessionsPerReport)
+	}
+	if len(b.IntegrityAlerts) > MaxIntegrityAlerts {
+		return fmt.Errorf("report contains %d integrity alerts, which exceeds limit %d", len(b.IntegrityAlerts), MaxIntegrityAlerts)
+	}
+	for i, alert := range b.IntegrityAlerts {
+		if strings.TrimSpace(alert) == "" || len(alert) > 256 {
+			return fmt.Errorf("integrity_alerts[%d]: alert must contain 1 to 256 characters", i)
+		}
 	}
 	for i, s := range b.AppSessions {
 		if err := validateInterval(s.ID, s.StartMs, s.EndMs); err != nil {

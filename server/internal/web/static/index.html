@@ -3,12 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PhoneMon Dashboard</title>
+  <title>PhoneMon Activity Dashboard</title>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <header>
-    <h1>PhoneMon Activity</h1>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="6" y="2" width="12" height="20" rx="2.5"></rect>
+        <path d="M10 18h4"></path>
+        <path d="M9 10l2 2 4-4"></path>
+      </svg>
+      <div>
+        <h1>PhoneMon</h1>
+        <p class="subtitle">Device Activity &amp; Security Telemetry</p>
+      </div>
+    </div>
     <div class="controls">
       <select id="deviceSelect" aria-label="Profile or Device"></select>
       <input type="date" id="dateInput" aria-label="Date">
@@ -17,7 +27,7 @@
         <option value="15">15-minute blocks</option>
         <option value="60">Hourly blocks</option>
       </select>
-      <button id="refreshBtn" type="button">Refresh</button>
+      <button id="refreshBtn" type="button" class="btn-primary">Refresh</button>
     </div>
   </header>
 
@@ -25,82 +35,47 @@
     <div class="error-banner" id="errorBanner" role="alert" hidden></div>
     <div class="health-bar" id="healthBar">Select a profile or device to inspect status.</div>
 
-    <details class="card profile-panel" id="profilePanel">
-      <summary>Manage Profiles and Device Assignments</summary>
-      <div class="profile-controls">
-        <input type="text" id="profileIdInput" placeholder="Profile ID (e.g. alex)" aria-label="Profile ID">
-        <input type="text" id="profileNameInput" placeholder="Display Name (e.g. Alex)" aria-label="Display Name">
-        <button id="saveProfileBtn" type="button">Save Profile</button>
-      </div>
-      <div class="grid-2 profile-tables">
-        <div>
-          <h3>Profiles</h3>
-          <div id="profileListWrap"></div>
-        </div>
-        <div>
-          <h3>Device Assignments</h3>
-          <div id="deviceAssignWrap"></div>
-        </div>
-      </div>
-    </details>
-
-    <details class="card profile-panel" id="pairingPanel">
-      <summary>Device Pairing and Security Alerts</summary>
-      <div class="profile-controls">
-        <input type="text" id="pairDeviceIdInput" placeholder="Optional Device ID filter" aria-label="Optional Device ID">
-        <button id="generateTokenBtn" type="button">Generate One-Time Pairing Token</button>
-      </div>
-      <div class="token-box" id="pairingTokenBox" hidden></div>
-      <div class="grid-2 profile-tables">
-        <div>
-          <h3>Paired Device Keys</h3>
-          <div id="pairedKeysWrap"></div>
-        </div>
-        <div>
-          <h3>Recent Tamper Alerts</h3>
-          <div id="tamperEventsWrap"></div>
-        </div>
-      </div>
-    </details>
-
     <div class="cards">
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Screen Time</h2>
         <div class="metric" id="metricScreen">--</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Foreground Apps</h2>
         <div class="metric" id="metricForeground">--</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Picture-in-Picture</h2>
         <div class="metric" id="metricPip">--</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Locked Media</h2>
         <div class="metric" id="metricLocked">--</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Hotspot</h2>
         <div class="metric" id="metricHotspot">--</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <h2>Heartbeats / Check-ins</h2>
         <div class="metric" id="metricHealth">--</div>
       </div>
     </div>
 
     <section class="card">
-      <h2>Activity Timeline</h2>
+      <div class="section-head">
+        <h2>Activity Timeline</h2>
+        <span class="section-hint">Hover or focus any block for details</span>
+      </div>
       <div class="legend">
         <span><span class="dot seg-screen"></span>Screen / Foreground</span>
         <span><span class="dot seg-pip"></span>Picture-in-Picture</span>
         <span><span class="dot seg-locked"></span>Locked Media</span>
         <span><span class="dot seg-hotspot"></span>Hotspot</span>
-        <span><span class="dot status-alive"></span>Alive (No data = Idle)</span>
+        <span><span class="dot status-alive"></span>Alive (Idle)</span>
         <span><span class="dot status-degraded"></span>Permissions OFF</span>
-        <span><span class="dot status-missing"></span>No Heartbeat / Disabled</span>
-        <span><span class="dot checkin-dot-legend"></span>Live Server Check-in</span>
+        <span><span class="dot status-missing"></span>No Heartbeat</span>
+        <span><span class="dot checkin-dot-legend"></span>Live Check-in</span>
       </div>
       <div class="timeline-wrap">
         <div class="timeline" id="timeline"></div>
@@ -111,32 +86,97 @@
 
     <div class="grid-2">
       <section class="card">
-        <h2>Foreground Apps</h2>
-        <div id="appTableWrap"></div>
+        <div class="section-head">
+          <h2>Foreground Apps</h2>
+          <div class="summary-badge">
+            <span class="summary-badge-label">Total</span>
+            <span class="summary-badge-value" id="foregroundListTotal">--</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="appTableWrap"></div>
       </section>
       <section class="card">
-        <h2>Picture-in-Picture Overlaps</h2>
-        <div id="pipTableWrap"></div>
+        <div class="section-head">
+          <h2>Picture-in-Picture Overlaps</h2>
+        </div>
+        <div class="table-wrap" id="pipTableWrap"></div>
       </section>
     </div>
 
     <div class="grid-2">
       <section class="card">
-        <h2>Locked Media Totals</h2>
-        <div id="lockedTableWrap"></div>
+        <div class="section-head">
+          <h2>Locked Media Totals</h2>
+        </div>
+        <div class="table-wrap" id="lockedTableWrap"></div>
       </section>
       <section class="card">
-        <h2>Recent PiP and Locked Sessions</h2>
-        <div id="sessionListWrap"></div>
+        <div class="section-head">
+          <h2>Recent PiP and Locked Sessions</h2>
+        </div>
+        <div class="table-wrap" id="sessionListWrap"></div>
       </section>
     </div>
 
     <section class="card">
-      <h2>Wi-Fi Hotspot Sessions</h2>
-      <div id="hotspotTableWrap"></div>
+      <div class="section-head">
+        <h2>Wi-Fi Hotspot Sessions</h2>
+      </div>
+      <div class="table-wrap" id="hotspotTableWrap"></div>
     </section>
+
+    <div class="grid-2">
+      <details class="card profile-panel" id="profilePanel">
+        <summary>Manage Profiles and Device Assignments</summary>
+        <div class="profile-controls">
+          <div class="field-group">
+            <label for="profileIdInput">Profile ID</label>
+            <input type="text" id="profileIdInput" placeholder="e.g. alex">
+          </div>
+          <div class="field-group">
+            <label for="profileNameInput">Display Name</label>
+            <input type="text" id="profileNameInput" placeholder="e.g. Alex">
+          </div>
+          <button id="saveProfileBtn" type="button" class="btn-primary">Save Profile</button>
+        </div>
+        <div class="profile-tables">
+          <div>
+            <h3>Profiles</h3>
+            <div class="table-wrap" id="profileListWrap"></div>
+          </div>
+          <div>
+            <h3>Device Assignments</h3>
+            <div class="table-wrap" id="deviceAssignWrap"></div>
+          </div>
+        </div>
+      </details>
+
+      <details class="card profile-panel" id="pairingPanel">
+        <summary>Device Pairing (QR Code) and Security Alerts</summary>
+        <div class="profile-controls">
+          <div class="field-group">
+            <label for="pairDeviceIdInput">Optional Device ID Filter</label>
+            <input type="text" id="pairDeviceIdInput" placeholder="Leave blank for any device">
+          </div>
+          <button id="generateTokenBtn" type="button" class="btn-accent">Generate Pairing QR</button>
+          <button id="generateUnlockBtn" type="button">Generate Unlock QR (3 min)</button>
+        </div>
+        <div class="token-box" id="pairingTokenBox" hidden></div>
+        <div class="profile-tables">
+          <div>
+            <h3>Paired Device Keys</h3>
+            <div class="table-wrap" id="pairedKeysWrap"></div>
+          </div>
+          <div>
+            <h3>Recent Tamper Alerts</h3>
+            <div class="table-wrap" id="tamperEventsWrap"></div>
+          </div>
+        </div>
+      </details>
+    </div>
   </main>
 
+  <script src="/qr.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

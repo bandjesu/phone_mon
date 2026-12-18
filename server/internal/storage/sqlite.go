@@ -71,6 +71,12 @@ type Store interface {
 	RevokeDevicePairing(ctx context.Context, deviceID string) error
 	RecordTamperEvent(ctx context.Context, deviceID, eventType, details string, nowMs int64) error
 	ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error)
+	GetOrCreateServerKey(
+		ctx context.Context,
+		keyID string,
+		nowMs int64,
+		generate func() ([]byte, []byte, error),
+	) ([]byte, []byte, error)
 	Close() error
 }
 
@@ -282,6 +288,12 @@ func initSchema(db *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_tamper_events_time
 			ON tamper_events(timestamp_ms DESC);`,
+		`CREATE TABLE IF NOT EXISTS server_keys (
+			key_id TEXT PRIMARY KEY,
+			private_key_pkcs8 BLOB NOT NULL,
+			public_key_spki BLOB NOT NULL,
+			created_at_ms INTEGER NOT NULL
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -1803,6 +1815,44 @@ func scanHotspots(rows *sql.Rows) ([]model.HotspotSession, error) {
 		return nil, fmt.Errorf("iterate hotspot sessions: %w", err)
 	}
 	return out, nil
+}
+
+// GetOrCreateServerKey loads an existing persistent server signing key or creates and stores one.
+func (s *SQLiteStore) GetOrCreateServerKey(
+	ctx context.Context,
+	keyID string,
+	nowMs int64,
+	generate func() ([]byte, []byte, error),
+) ([]byte, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var privDER, pubDER []byte
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT private_key_pkcs8, public_key_spki FROM server_keys WHERE key_id = ?`,
+		keyID,
+	).Scan(&privDER, &pubDER)
+	if err == nil {
+		return privDER, pubDER, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, fmt.Errorf("query server key: %w", err)
+	}
+
+	privDER, pubDER, err = generate()
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate server key: %w", err)
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO server_keys(key_id, private_key_pkcs8, public_key_spki, created_at_ms)
+		 VALUES (?, ?, ?, ?)`,
+		keyID, privDER, pubDER, nowMs,
+	); err != nil {
+		return nil, nil, fmt.Errorf("insert server key: %w", err)
+	}
+	return privDER, pubDER, nil
 }
 
 func boolToInt(v bool) int {

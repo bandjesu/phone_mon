@@ -428,3 +428,154 @@ func TestClockSkewRejectsExtremeTimestamps(t *testing.T) {
 		}
 	}
 }
+
+func TestUnlockQrGenerationAndIntegrityAlerts(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// 1. Start pairing and complete pairing; verify unlock_public_key_spki_b64 is returned.
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader([]byte(`{"device_id":"kid-lock"}`)))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("pairing start failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("unmarshal start resp: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate device key: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal device spki: %v", err)
+	}
+	tokenHash := deviceauth.HashToken(startResp.PairingToken)
+	spkiHash := deviceauth.SHA256Hex(spkiDER)
+	pairSig, err := deviceauth.SignPayload(priv, deviceauth.CanonicalPairPayload("kid-lock", tokenHash, nowMs, spkiHash))
+	if err != nil {
+		t.Fatalf("sign pair payload: %v", err)
+	}
+	pairBody, err := json.Marshal(model.PairRequest{
+		PairingToken:     startResp.PairingToken,
+		DeviceID:         "kid-lock",
+		DeviceLabel:      "Kid Pixel",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spkiDER),
+		HardwareBacked:   true,
+		TimestampMs:      nowMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(pairSig),
+	})
+	if err != nil {
+		t.Fatalf("marshal pair: %v", err)
+	}
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", "kid-cn")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+	var pairResp struct {
+		UnlockPublicKeySPKIB64 string `json:"unlock_public_key_spki_b64"`
+	}
+	if err := json.Unmarshal(pairRec.Body.Bytes(), &pairResp); err != nil {
+		t.Fatalf("unmarshal pair resp: %v", err)
+	}
+	if pairResp.UnlockPublicKeySPKIB64 == "" {
+		t.Fatalf("expected unlock_public_key_spki_b64 in pair response")
+	}
+
+	// 2. Generate a 3-minute unlock QR code and verify its signature against the paired unlock public key.
+	unlockReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", bytes.NewReader([]byte(`{"device_id":"kid-lock"}`)))
+	unlockReq.Header.Set("Content-Type", "application/json")
+	unlockRec := httptest.NewRecorder()
+	h.ServeHTTP(unlockRec, unlockReq)
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("unlock start failed: %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+	var unlockResp struct {
+		DeviceID      string `json:"device_id"`
+		IssuedAtMs    int64  `json:"issued_at_ms"`
+		ExpiresAtMs   int64  `json:"expires_at_ms"`
+		WindowMs      int64  `json:"window_ms"`
+		Nonce         string `json:"nonce"`
+		SignatureB64u string `json:"signature_b64u"`
+		QRURI         string `json:"qr_uri"`
+	}
+	if err := json.Unmarshal(unlockRec.Body.Bytes(), &unlockResp); err != nil {
+		t.Fatalf("unmarshal unlock resp: %v", err)
+	}
+	if unlockResp.WindowMs != deviceauth.UnlockWindowMs || unlockResp.ExpiresAtMs-unlockResp.IssuedAtMs != 3*60*1000 {
+		t.Fatalf("expected 3-minute unlock window, got window=%d delta=%d", unlockResp.WindowMs, unlockResp.ExpiresAtMs-unlockResp.IssuedAtMs)
+	}
+	unlockPubDER, err := base64.StdEncoding.DecodeString(pairResp.UnlockPublicKeySPKIB64)
+	if err != nil {
+		t.Fatalf("decode unlock pubkey: %v", err)
+	}
+	unlockPub, err := deviceauth.ParseECDSAP256PublicKey(unlockPubDER)
+	if err != nil {
+		t.Fatalf("parse unlock pubkey: %v", err)
+	}
+	sigDER, err := base64.RawURLEncoding.DecodeString(unlockResp.SignatureB64u)
+	if err != nil {
+		t.Fatalf("decode unlock sig: %v", err)
+	}
+	canonicalUnlock := deviceauth.CanonicalUnlockPayload(unlockResp.DeviceID, unlockResp.IssuedAtMs, unlockResp.Nonce)
+	if !deviceauth.VerifySignature(unlockPub, canonicalUnlock, sigDER) {
+		t.Fatalf("unlock QR signature failed verification")
+	}
+
+	// 3. Submit a signed report with integrity_alerts and verify it appears in /api/v1/tamper.
+	reportBody, err := json.Marshal(model.ReportBatch{
+		BatchID:         "b-integrity-1",
+		DeviceID:        "kid-lock",
+		DeviceLabel:     "Kid Pixel",
+		SentAtMs:        nowMs,
+		IntegrityAlerts: []string{"Local database rows do not match the hardware-signed digest."},
+	})
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	bodyHash := deviceauth.SHA256Hex(reportBody)
+	reqSig, err := deviceauth.SignPayload(priv, deviceauth.CanonicalRequestPayload(http.MethodPost, "/ingest/v1/report", "kid-lock", nowMs, 1, bodyHash))
+	if err != nil {
+		t.Fatalf("sign report payload: %v", err)
+	}
+	repReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(reportBody))
+	repReq.Header.Set("Content-Type", "application/json")
+	repReq.Header.Set("X-Client-Cert-CN", "kid-cn")
+	repReq.Header.Set("X-PhoneMon-Device-Id", "kid-lock")
+	repReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	repReq.Header.Set("X-PhoneMon-Seq", "1")
+	repReq.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(reqSig))
+	repRec := httptest.NewRecorder()
+	h.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("signed report failed: %d %s", repRec.Code, repRec.Body.String())
+	}
+
+	tamperRec := httptest.NewRecorder()
+	h.ServeHTTP(tamperRec, httptest.NewRequest(http.MethodGet, "/api/v1/tamper", nil))
+	if tamperRec.Code != http.StatusOK {
+		t.Fatalf("list tamper failed: %d", tamperRec.Code)
+	}
+	if !bytes.Contains(tamperRec.Body.Bytes(), []byte("db_integrity_tampered")) {
+		t.Fatalf("expected db_integrity_tampered event in tamper log, got: %s", tamperRec.Body.String())
+	}
+}

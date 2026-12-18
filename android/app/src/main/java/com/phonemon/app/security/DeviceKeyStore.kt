@@ -56,6 +56,21 @@ class DeviceKeyStore {
         }
     }
 
+    fun getPublicKey(alias: String = DEFAULT_KEY_ALIAS): java.security.PublicKey? {
+        synchronized(keyLock) {
+            return try {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                ks.getCertificate(alias)?.publicKey
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun getOrCreateIntegrityKey(): DeviceKeyMaterial {
+        return getOrCreateKey(DB_INTEGRITY_KEY_ALIAS)
+    }
+
     fun sign(payload: ByteArray, alias: String = DEFAULT_KEY_ALIAS): ByteArray {
         synchronized(keyLock) {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -154,6 +169,7 @@ class DeviceKeyStore {
 
     companion object {
         const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
+        const val DB_INTEGRITY_KEY_ALIAS = "phonemon_db_integrity_key"
         private val keyLock = Any()
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     }

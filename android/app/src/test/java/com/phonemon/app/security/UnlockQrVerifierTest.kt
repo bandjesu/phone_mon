@@ -1,0 +1,127 @@
+package com.phonemon.app.security
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLEncoder
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
+
+class UnlockQrVerifierTest {
+    private fun generateServerKey(): KeyPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        return kpg.generateKeyPair()
+    }
+
+    private fun buildSignedQr(
+        kp: KeyPair,
+        issuedAtMs: Long,
+        nonce: String,
+        deviceId: String = ""
+    ): String {
+        val payload = UnlockQrVerifier.canonicalUnlockPayload(deviceId, issuedAtMs, nonce)
+        val sig = RequestSigner.signEcdsaSha256(kp.private, payload)
+        val sigB64u = Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+        val sb = StringBuilder("phonemon://unlock?ts=$issuedAtMs&nonce=${URLEncoder.encode(nonce, "UTF-8")}&sig=$sigB64u")
+        if (deviceId.isNotEmpty()) {
+            sb.append("&device_id=").append(URLEncoder.encode(deviceId, "UTF-8"))
+        }
+        return sb.toString()
+    }
+
+    @Test
+    fun acceptsValidUnlockQrWithinThreeMinuteWindow() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, issuedAtMs, "nonce-abc-123456", "alex-pixel")
+
+        val res = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 2 * 60 * 1000L, // 2 minutes later
+            isNonceUsed = { false }
+        )
+        assertTrue(res is UnlockQrVerifier.VerifyResult.Valid)
+        val valid = res as UnlockQrVerifier.VerifyResult.Valid
+        assertEquals("nonce-abc-123456", valid.nonce)
+        assertEquals(issuedAtMs, valid.issuedAtMs)
+    }
+
+    @Test
+    fun rejectsExpiredUnlockQrPastThreeMinutes() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, issuedAtMs, "nonce-exp-123456", "alex-pixel")
+
+        val res = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 3 * 60 * 1000L + 1L,
+            isNonceUsed = { false }
+        )
+        assertTrue(res is UnlockQrVerifier.VerifyResult.Rejected)
+        assertTrue((res as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("expired"))
+    }
+
+    @Test
+    fun rejectsFutureTimestampBeyondSkewGuard() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val nowMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, nowMs + 60_000L, "nonce-fut-123456")
+
+        val res = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = nowMs,
+            isNonceUsed = { false }
+        )
+        assertTrue(res is UnlockQrVerifier.VerifyResult.Rejected)
+    }
+
+    @Test
+    fun rejectsReusedNonceAndWrongDeviceAndTamperedSignature() {
+        val kp = generateServerKey()
+        val otherKp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, issuedAtMs, "nonce-used-12345", "alex-pixel")
+
+        val reused = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 5_000L,
+            isNonceUsed = { it == "nonce-used-12345" }
+        )
+        assertTrue(reused is UnlockQrVerifier.VerifyResult.Rejected)
+        assertTrue((reused as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("already been used"))
+
+        val wrongDevice = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "other-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 5_000L,
+            isNonceUsed = { false }
+        )
+        assertTrue(wrongDevice is UnlockQrVerifier.VerifyResult.Rejected)
+
+        val wrongKeyQr = buildSignedQr(otherKp, issuedAtMs, "nonce-bad-123456", "alex-pixel")
+        val wrongSig = UnlockQrVerifier.verify(
+            rawQr = wrongKeyQr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 5_000L,
+            isNonceUsed = { false }
+        )
+        assertTrue(wrongSig is UnlockQrVerifier.VerifyResult.Rejected)
+    }
+}
