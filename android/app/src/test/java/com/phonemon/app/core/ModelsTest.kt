@@ -168,4 +168,62 @@ class ModelsTest {
         assertEquals("manual", second.getString("source"))
         assertTrue(second.getBoolean("notification_access_granted"))
     }
+
+    @Test
+    fun serializesHotspotSessionsIntegrityAlertsAndMediaMetadata() {
+        val payload = ReportBatchPayload(
+            batchId = "batch-4",
+            deviceId = "dev-4",
+            deviceLabel = "Pixel 9",
+            sentAtMs = 1_700_001_000_000L,
+            appSessions = emptyList(),
+            pipSessions = emptyList(),
+            mediaSessions = listOf(
+                MediaSessionRecord(
+                    id = "media-meta-1",
+                    packageName = "com.spotify.music",
+                    appLabel = "Spotify",
+                    startMs = 1_700_000_000_000L,
+                    endMs = 1_700_000_120_000L,
+                    screenState = "locked",
+                    audioOutput = "earphones_bt",
+                    mediaTitle = "Midnight City",
+                    mediaArtist = "M83"
+                )
+            ),
+            heartbeat = null,
+            hotspotSessions = listOf(
+                HotspotSessionRecord(
+                    id = "hs-1",
+                    startMs = 1_700_000_200_000L,
+                    endMs = 1_700_000_500_000L,
+                    source = "broadcast"
+                )
+            ),
+            integrityAlerts = listOf(
+                "PhoneMon detected a wall-clock jump (backward by 400s).",
+                "The database integrity seal is missing."
+            )
+        )
+
+        val json = JSONObject(payload.toJsonString())
+        val mediaJson = json.getJSONArray("media_sessions").getJSONObject(0)
+        assertEquals("Midnight City", mediaJson.getString("media_title"))
+        assertEquals("M83", mediaJson.getString("media_artist"))
+
+        assertTrue(json.has("hotspot_sessions"))
+        val hsArr = json.getJSONArray("hotspot_sessions")
+        assertEquals(1, hsArr.length())
+        val hsJson = hsArr.getJSONObject(0)
+        assertEquals("hs-1", hsJson.getString("id"))
+        assertEquals(1_700_000_200_000L, hsJson.getLong("start_ms"))
+        assertEquals(1_700_000_500_000L, hsJson.getLong("end_ms"))
+        assertEquals("broadcast", hsJson.getString("source"))
+
+        assertTrue(json.has("integrity_alerts"))
+        val alertsArr = json.getJSONArray("integrity_alerts")
+        assertEquals(2, alertsArr.length())
+        assertEquals("PhoneMon detected a wall-clock jump (backward by 400s).", alertsArr.getString(0))
+        assertEquals("The database integrity seal is missing.", alertsArr.getString(1))
+    }
 }

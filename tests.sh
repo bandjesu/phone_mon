@@ -36,6 +36,10 @@ cleanup() {
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
+  if [[ -n "${SIG_SERVER_PID:-}" ]]; then
+    kill "$SIG_SERVER_PID" 2>/dev/null || true
+    wait "$SIG_SERVER_PID" 2>/dev/null || true
+  fi
   rm -rf -- "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -98,10 +102,11 @@ REPORT_PAYLOAD=$(cat <<EOF
 }
 EOF
 )
-curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
+REPORT_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
   -H 'Content-Type: application/json' \
   -H 'X-Client-Cert-CN: smoke-phone' \
-  -d "$REPORT_PAYLOAD" | grep -q '"accepted"'
+  -d "$REPORT_PAYLOAD")"
+grep -q '"accepted"' <<<"$REPORT_RESP"
 
 # Reject cross-device spoof from a different client certificate (403).
 SPOOF_PAYLOAD=$(cat <<EOF
@@ -123,17 +128,54 @@ if [[ "$SPOOF_CODE" != "403" ]]; then
 fi
 
 # Check that dashboard timeline returns exact totals.
-curl -fsS "http://127.0.0.1:18991/api/v1/timeline?device_id=smoke-dev&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5" \
-  | grep -q '"total_pip_ms":120000'
+TIMELINE_RESP="$(curl -fsS "http://127.0.0.1:18991/api/v1/timeline?device_id=smoke-dev&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5")"
+grep -q '"total_pip_ms":120000' <<<"$TIMELINE_RESP"
 
 # Create a profile, assign the device, and query the combined profile timeline.
-curl -fsS -X POST http://127.0.0.1:18991/api/v1/profiles \
+PROFILE_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/api/v1/profiles \
   -H 'Content-Type: application/json' \
-  -d '{"profile_id":"alex","display_name":"Alex"}' | grep -q '"saved"'
-curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/profile \
+  -d '{"profile_id":"alex","display_name":"Alex"}')"
+grep -q '"saved"' <<<"$PROFILE_RESP"
+
+ASSIGN_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/profile \
   -H 'Content-Type: application/json' \
-  -d '{"device_id":"smoke-dev","profile_id":"alex"}' | grep -q '"assigned"'
-curl -fsS "http://127.0.0.1:18991/api/v1/timeline?profile_id=alex&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5" \
-  | grep -q '"total_pip_ms":120000'
+  -d '{"device_id":"smoke-dev","profile_id":"alex"}')"
+grep -q '"assigned"' <<<"$ASSIGN_RESP"
+
+PROFILE_TIMELINE_RESP="$(curl -fsS "http://127.0.0.1:18991/api/v1/timeline?profile_id=alex&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5")"
+grep -q '"total_pip_ms":120000' <<<"$PROFILE_TIMELINE_RESP"
+
+# Check that default -require-device-sig=true rejects unsigned /ingest/v1/report with 401.
+"$TMP_DIR/phonemon-server" \
+  -listen 127.0.0.1:18992 \
+  -db "$TMP_DIR/sig.db" \
+  -ingest-prefix /ingest/v1 \
+  -require-cert-header \
+  >"$TMP_DIR/sig-server.log" 2>&1 &
+SIG_SERVER_PID=$!
+
+SIG_READY=0
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:18992/ >/dev/null 2>&1; then
+    SIG_READY=1
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ "$SIG_READY" -ne 1 ]]; then
+  echo "Error: Signed-mode server did not become ready in time." >&2
+  cat "$TMP_DIR/sig-server.log" >&2 || true
+  exit 1
+fi
+
+UNSIGNED_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18992/ingest/v1/report \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Cert-CN: smoke-phone' \
+  -d "$REPORT_PAYLOAD")"
+if [[ "$UNSIGNED_CODE" != "401" ]]; then
+  echo "Error: Expected 401 for unsigned report under default require-device-sig, got $UNSIGNED_CODE." >&2
+  exit 1
+fi
 
 echo "ALL TESTS PASSED."

@@ -148,4 +148,87 @@ class UnlockQrVerifierTest {
             assertTrue(res is UnlockQrVerifier.VerifyResult.Rejected)
         }
     }
+
+    @Test
+    fun rejectsBlankAndCorruptUnlockPublicKey() {
+        val kp = generateServerKey()
+        val issuedAtMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, issuedAtMs, "nonce-key-123456", "alex-pixel")
+
+        for (badKey in listOf("", "   ", "not-valid-base64!!!", "AAAA")) {
+            val res = UnlockQrVerifier.verify(
+                rawQr = qr,
+                expectedDeviceId = "alex-pixel",
+                unlockPublicKeySpkiB64 = badKey,
+                nowMs = issuedAtMs + 1_000L,
+                isNonceUsed = { false }
+            )
+            assertTrue("Expected Rejected for unlockPublicKeySpkiB64='$badKey'", res is UnlockQrVerifier.VerifyResult.Rejected)
+        }
+    }
+
+    @Test
+    fun enforcesNonceLengthBounds() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+
+        val tooShort = buildSignedQr(kp, issuedAtMs, "a".repeat(7), "alex-pixel")
+        assertNull(UnlockQrVerifier.parse(tooShort))
+
+        val tooLong = buildSignedQr(kp, issuedAtMs, "a".repeat(129), "alex-pixel")
+        assertNull(UnlockQrVerifier.parse(tooLong))
+
+        val minLen = buildSignedQr(kp, issuedAtMs, "a".repeat(8), "alex-pixel")
+        val minRes = UnlockQrVerifier.verify(minLen, "alex-pixel", pubB64, issuedAtMs + 1_000L) { false }
+        assertTrue(minRes is UnlockQrVerifier.VerifyResult.Valid)
+
+        val maxLen = buildSignedQr(kp, issuedAtMs, "b".repeat(128), "alex-pixel")
+        val maxRes = UnlockQrVerifier.verify(maxLen, "alex-pixel", pubB64, issuedAtMs + 1_000L) { false }
+        assertTrue(maxRes is UnlockQrVerifier.VerifyResult.Valid)
+    }
+
+    @Test
+    fun acceptsWildcardEmptyDeviceIdForAnyDevice() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val wildcardQr = buildSignedQr(kp, issuedAtMs, "nonce-wild-12345", deviceId = "")
+
+        val res = UnlockQrVerifier.verify(
+            rawQr = wildcardQr,
+            expectedDeviceId = "any-paired-device",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 10_000L,
+            isNonceUsed = { false }
+        )
+        assertTrue(res is UnlockQrVerifier.VerifyResult.Valid)
+        assertEquals("", (res as UnlockQrVerifier.VerifyResult.Valid).deviceId)
+    }
+
+    @Test
+    fun enforcesExactThreeMinuteWindowBoundary() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val qr = buildSignedQr(kp, issuedAtMs, "nonce-bnd-123456", "alex-pixel")
+
+        val exactBoundary = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 180_000L,
+            isNonceUsed = { false }
+        )
+        assertTrue(exactBoundary is UnlockQrVerifier.VerifyResult.Valid)
+
+        val pastBoundary = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = issuedAtMs + 180_001L,
+            isNonceUsed = { false }
+        )
+        assertTrue(pastBoundary is UnlockQrVerifier.VerifyResult.Rejected)
+    }
 }

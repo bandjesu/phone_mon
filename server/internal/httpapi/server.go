@@ -3,11 +3,13 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"mime"
 	"net/http"
@@ -57,7 +59,7 @@ func NewHandler(cfg Config) http.Handler {
 	// Public ingest routes intended for reverse proxy exposure behind mTLS.
 	mux.HandleFunc(prefix+"/pair", handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
 	mux.HandleFunc(prefix+"/report", handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now))
-	mux.HandleFunc(prefix+"/ping", handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
+	mux.HandleFunc(prefix+"/ping", handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now))
 
 	// Private dashboard API routes intended for LAN-only access.
 	mux.HandleFunc("/api/v1/devices", handleDevices(cfg.Store))
@@ -92,8 +94,11 @@ func handleIngestPing(
 	store storage.Store,
 	certHeader string,
 	requireCert bool,
+	requireDeviceSig bool,
 	now func() time.Time,
 ) http.HandlerFunc {
+	// Keep pre-pairing connectivity checks open for unpaired devices even when requireDeviceSig is true.
+	_ = requireDeviceSig
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -131,37 +136,69 @@ func handleIngestPing(
 			return
 		}
 
-		pairedVerified := false
-		var signedSeq uint64
-		if sigVals := r.Header.Values(headerSignature); len(sigVals) > 0 {
-			if strings.TrimSpace(sigVals[0]) == "" {
-				writeJSONError(w, http.StatusUnauthorized, "request omits a valid device signature")
+		hdrDeviceID := strings.TrimSpace(r.Header.Get(headerDeviceID))
+		hasAnySigHeader := len(r.Header.Values(headerDeviceID)) > 0 ||
+			len(r.Header.Values(headerTimestamp)) > 0 ||
+			len(r.Header.Values(headerSeq)) > 0 ||
+			len(r.Header.Values(headerSignature)) > 0
+
+		resolvedDeviceID := deviceID
+		if resolvedDeviceID == "" && hdrDeviceID != "" && model.ValidDeviceID(hdrDeviceID) {
+			resolvedDeviceID = hdrDeviceID
+		}
+		if resolvedDeviceID == "" && cn != "" && store != nil {
+			foundID, err := store.ResolveDeviceByCertCN(r.Context(), cn)
+			if err == nil {
+				resolvedDeviceID = foundID
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to resolve device")
 				return
 			}
-			if store != nil {
-				hdrDeviceID := strings.TrimSpace(r.Header.Get(headerDeviceID))
-				if deviceID != "" && hdrDeviceID != "" && deviceID != hdrDeviceID {
-					recordTamperBestEffort(r, store, deviceID, "ping_device_mismatch", "ping query device_id differs from header device_id", nowMs)
-					writeJSONError(w, http.StatusUnauthorized, "signed device_id does not match query")
+		}
+
+		pairedVerified := false
+		var signedSeq uint64
+		if hasAnySigHeader {
+			if deviceID != "" && hdrDeviceID != "" && deviceID != hdrDeviceID {
+				recordTamperBestEffort(r, store, deviceID, "ping_device_mismatch", "ping query device_id differs from header device_id", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "signed device_id does not match query")
+				return
+			}
+			sigDevID := hdrDeviceID
+			if sigDevID == "" {
+				sigDevID = resolvedDeviceID
+			}
+			if !model.ValidDeviceID(sigDevID) {
+				recordTamperBestEffort(r, store, auditDeviceID(resolvedDeviceID, cn), "sig_invalid_device", "signed ping omits a valid device_id", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "signed ping omits a valid device_id")
+				return
+			}
+			if store == nil {
+				if strings.TrimSpace(r.Header.Get(headerSignature)) == "" {
+					writeJSONError(w, http.StatusUnauthorized, "request omits a valid device signature")
 					return
 				}
-				if hdrDeviceID == "" {
-					hdrDeviceID = deviceID
-				}
-				if !model.ValidDeviceID(hdrDeviceID) {
-					writeJSONError(w, http.StatusUnauthorized, "signed ping omits a valid device_id")
-					return
-				}
-				seq, errStatus, errMsg := verifySignedRequest(r, store, hdrDeviceID, nil, nowMs)
+			} else {
+				seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
 				if errStatus != 0 {
 					writeJSONError(w, errStatus, errMsg)
 					return
 				}
 				signedSeq = seq
 				pairedVerified = true
-				if deviceID == "" {
-					deviceID = hdrDeviceID
-				}
+				deviceID = sigDevID
+				resolvedDeviceID = sigDevID
+			}
+		} else if store != nil && resolvedDeviceID != "" {
+			_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
+			if keyErr == nil {
+				recordTamperBestEffort(r, store, resolvedDeviceID, "ping_unsigned", "paired device sent unsigned ping", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "paired device requires a signed ping")
+				return
+			}
+			if !errors.Is(keyErr, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to load device key")
+				return
 			}
 		}
 		if store != nil {
@@ -193,13 +230,7 @@ func handleIngestPing(
 		}
 		if hasPhoneTime && !isWithinClockSkew(nowMs, phoneTimeMs, deviceauth.MaxClockSkewMs) {
 			clockDriftDetected = true
-			auditDev := deviceID
-			if auditDev == "" {
-				auditDev = cn
-			}
-			if auditDev == "" {
-				auditDev = "unknown"
-			}
+			auditDev := auditDeviceID(resolvedDeviceID, cn)
 			driftSec := (phoneTimeMs - nowMs) / 1000
 			recordTamperBestEffort(
 				r,
@@ -225,6 +256,16 @@ func handleIngestPing(
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+func auditDeviceID(deviceID, cn string) string {
+	if deviceID != "" {
+		return deviceID
+	}
+	if cn != "" {
+		return cn
+	}
+	return "unknown"
 }
 
 func handleIngestPair(
@@ -305,6 +346,12 @@ func handleIngestPair(
 			}
 		}
 
+		unlockPubB64, err := getUnlockPublicKeyB64(r, store, now)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load unlock key")
+			return
+		}
+
 		fingerprint := deviceauth.KeyFingerprint(spkiDER)
 		if err := store.CompletePairing(
 			r.Context(),
@@ -337,11 +384,6 @@ func handleIngestPair(
 			return
 		}
 
-		unlockPubB64, err := getUnlockPublicKeyB64(r, store, now)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "server failed to load unlock key")
-			return
-		}
 		lastReportedPointMs, err := store.GetDeviceLastReportedPoint(r.Context(), req.DeviceID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "server failed to load device report cursor")
@@ -428,22 +470,50 @@ func handleIngestReport(
 			}
 		}
 
-		var signedSeq uint64
+		var (
+			signedSeq uint64
+			lastSeq   uint64
+		)
 		if needSig {
-			seq, sigStatus, sigMsg := verifySignedRequest(r, store, batch.DeviceID, rawBody, nowMs)
+			seq, prevSeq, sigStatus, sigMsg := verifySignedRequest(r, store, batch.DeviceID, rawBody, nowMs)
 			if sigStatus != 0 {
 				writeJSONError(w, sigStatus, sigMsg)
 				return
 			}
 			signedSeq = seq
+			lastSeq = prevSeq
+		}
+
+		if cn != "" {
+			existingCN, ownerErr := store.GetDeviceCertCN(r.Context(), batch.DeviceID)
+			if ownerErr != nil && !errors.Is(ownerErr, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to load device owner")
+				return
+			}
+			if ownerErr == nil && existingCN != "" && existingCN != cn {
+				recordTamperBestEffort(r, store, batch.DeviceID, "report_cert_mismatch", "client cert CN does not own device_id", nowMs)
+				writeJSONError(w, http.StatusForbidden, "client certificate does not own device_id")
+				return
+			}
+		}
+		if needSig && signedSeq <= lastSeq {
+			recordTamperBestEffort(r, store, batch.DeviceID, "report_seq_replay", "sequence number is not newer than last accepted sequence", nowMs)
+			writeJSONError(w, http.StatusConflict, "request sequence number repeats or decreases")
+			return
 		}
 
 		if !isWithinClockSkew(nowMs, batch.SentAtMs, deviceauth.MaxClockSkewMs) {
+			if needSig {
+				recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
+			}
 			recordTamperBestEffort(r, store, batch.DeviceID, "report_clock_drift", "report sent_at_ms differs from server time by more than 5 minutes", nowMs)
 			writeJSONError(w, http.StatusConflict, "report sent_at_ms exceeds 5-minute clock drift limit")
 			return
 		}
 		if batchHasFutureTimestamp(batch, nowMs+deviceauth.MaxClockSkewMs) {
+			if needSig {
+				recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
+			}
 			recordTamperBestEffort(r, store, batch.DeviceID, "report_future_data", "report contains timestamps more than 5 minutes in the future", nowMs)
 			writeJSONError(w, http.StatusConflict, "report contains future data beyond the 5-minute limit")
 			return
@@ -467,6 +537,9 @@ func handleIngestReport(
 				return
 			}
 			if errors.Is(err, storage.ErrBackdatedReport) {
+				if needSig {
+					recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
+				}
 				recordTamperBestEffort(r, store, batch.DeviceID, "report_backdated_data", "report contains data older than the most recently reported point", nowMs)
 				writeJSONError(w, http.StatusConflict, "report contains past data before the most recently reported point")
 				return
@@ -478,11 +551,6 @@ func handleIngestReport(
 			}
 			writeJSONError(w, http.StatusInternalServerError, "server failed to store the report batch")
 			return
-		}
-		if inserted {
-			for _, alert := range batch.IntegrityAlerts {
-				recordTamperBestEffort(r, store, batch.DeviceID, "db_integrity_tampered", strings.TrimSpace(alert), nowMs)
-			}
 		}
 		status := "accepted"
 		if !inserted {
@@ -517,66 +585,75 @@ func verifySignedRequest(
 	deviceID string,
 	rawBody []byte,
 	nowMs int64,
-) (uint64, int, string) {
+) (uint64, uint64, int, string) {
 	if status, msg := checkDuplicateAuthHeaders(r); status != 0 {
-		return 0, status, msg
+		return 0, 0, status, msg
 	}
 	hdrDev := strings.TrimSpace(r.Header.Get(headerDeviceID))
 	if hdrDev != "" && hdrDev != deviceID {
 		recordTamperBestEffort(r, store, deviceID, "sig_device_mismatch", "header device_id differs from payload device_id", nowMs)
-		return 0, http.StatusUnauthorized, "signed device_id does not match payload"
+		return 0, 0, http.StatusUnauthorized, "signed device_id does not match payload"
 	}
 	tsRaw := strings.TrimSpace(r.Header.Get(headerTimestamp))
 	seqRaw := strings.TrimSpace(r.Header.Get(headerSeq))
 	sigRaw := strings.TrimSpace(r.Header.Get(headerSignature))
 	if tsRaw == "" || seqRaw == "" || sigRaw == "" {
 		recordTamperBestEffort(r, store, deviceID, "sig_missing", "request omits required device signature headers", nowMs)
-		return 0, http.StatusUnauthorized, "request omits required device signature headers"
+		return 0, 0, http.StatusUnauthorized, "request omits required device signature headers"
 	}
 	tsMs, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil || !isWithinClockSkew(nowMs, tsMs, deviceauth.MaxClockSkewMs) {
 		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", "signed timestamp outside allowed skew", nowMs)
-		return 0, http.StatusUnauthorized, "signed timestamp exceeds allowed clock skew"
+		return 0, 0, http.StatusUnauthorized, "signed timestamp exceeds allowed clock skew"
 	}
 	seq, err := strconv.ParseUint(seqRaw, 10, 64)
-	if err != nil || seq == 0 {
-		recordTamperBestEffort(r, store, deviceID, "sig_invalid_seq", "sequence header is not a positive integer", nowMs)
-		return 0, http.StatusUnauthorized, "request sequence header is invalid"
+	if err != nil || seq == 0 || seq > math.MaxInt64 {
+		recordTamperBestEffort(r, store, deviceID, "sig_invalid_seq", "sequence header is not a valid positive integer", nowMs)
+		return 0, 0, http.StatusUnauthorized, "request sequence header is invalid"
 	}
 	sigDER, err := base64.StdEncoding.DecodeString(sigRaw)
 	if err != nil {
 		recordTamperBestEffort(r, store, deviceID, "sig_invalid_b64", "signature header contains invalid base64", nowMs)
-		return 0, http.StatusUnauthorized, "request signature contains invalid base64"
+		return 0, 0, http.StatusUnauthorized, "request signature contains invalid base64"
 	}
 
 	keyRec, err := store.GetDeviceKey(r.Context(), deviceID)
 	if errors.Is(err, storage.ErrNotFound) {
 		recordTamperBestEffort(r, store, deviceID, "sig_unpaired", "device is not paired with a hardware key", nowMs)
-		return 0, http.StatusUnauthorized, "device is not paired"
+		return 0, 0, http.StatusUnauthorized, "device is not paired"
 	}
 	if err != nil {
-		return 0, http.StatusInternalServerError, "server failed to load device key"
+		return 0, 0, http.StatusInternalServerError, "server failed to load device key"
 	}
 	pubKey, err := deviceauth.ParseECDSAP256PublicKey(keyRec.PublicKeySPKI)
 	if err != nil {
-		return 0, http.StatusInternalServerError, "stored device key is invalid"
+		return 0, 0, http.StatusInternalServerError, "stored device key is invalid"
 	}
 
 	bodyHash := deviceauth.SHA256Hex(rawBody)
 	canonical := deviceauth.CanonicalRequestPayload(r.Method, r.URL.Path, deviceID, tsMs, seq, bodyHash)
 	if !deviceauth.VerifySignature(pubKey, canonical, sigDER) {
 		recordTamperBestEffort(r, store, deviceID, "sig_invalid", "ECDSA P-256 signature is invalid", nowMs)
-		return 0, http.StatusUnauthorized, "device signature is invalid"
+		return 0, 0, http.StatusUnauthorized, "device signature is invalid"
 	}
-	return seq, 0, ""
+	return seq, keyRec.LastSeq, 0, ""
+}
+
+func recordIntegrityAlertsBestEffort(r *http.Request, store storage.Store, deviceID string, alerts []string, nowMs int64) {
+	for _, alert := range alerts {
+		recordTamperBestEffort(r, store, deviceID, "db_integrity_tampered", strings.TrimSpace(alert), nowMs)
+	}
 }
 
 func recordTamperBestEffort(r *http.Request, store storage.Store, deviceID, eventType, details string, nowMs int64) {
 	if store == nil {
 		return
 	}
-	// Audit logging failure must not alter the primary authentication rejection response.
-	_ = store.RecordTamperEvent(r.Context(), deviceID, eventType, details, nowMs)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if err := store.RecordTamperEvent(ctx, deviceID, eventType, details, nowMs); err != nil {
+		log.Printf("phonemon: tamper event write failed for device=%s type=%s: %v", deviceID, eventType, err)
+	}
 }
 
 func batchHasFutureTimestamp(batch model.ReportBatch, maxAllowedMs int64) bool {
@@ -782,7 +859,27 @@ func handleListTamperEvents(store storage.Store) http.HandlerFunc {
 			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
 			return
 		}
-		events, err := store.ListTamperEvents(r.Context(), 50)
+		q := r.URL.Query()
+		limit := 50
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed < 1 || parsed > 500 {
+				writeJSONError(w, http.StatusBadRequest, "limit must be between 1 and 500")
+				return
+			}
+			limit = parsed
+		}
+		deviceID := strings.TrimSpace(q.Get("device_id"))
+		if deviceID != "" && !model.ValidDeviceID(deviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		eventType := strings.TrimSpace(q.Get("event_type"))
+		if eventType != "" && !model.ValidDeviceID(eventType) {
+			writeJSONError(w, http.StatusBadRequest, "event_type must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		events, err := store.ListTamperEventsFiltered(r.Context(), deviceID, eventType, limit)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "server failed to load tamper events")
 			return
@@ -1170,7 +1267,8 @@ func isMutatingMethod(method string) bool {
 }
 
 func validateSameOrigin(r *http.Request) string {
-	if sfsVals := r.Header.Values("Sec-Fetch-Site"); len(sfsVals) > 0 {
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 0 {
 		if len(sfsVals) > 1 {
 			return "server rejects cross-site request"
 		}
@@ -1179,13 +1277,15 @@ func validateSameOrigin(r *http.Request) string {
 			return "server rejects cross-site request"
 		}
 	}
-	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+	origins := r.Header.Values("Origin")
+	if len(origins) > 0 {
 		if len(origins) > 1 {
 			return "server rejects mismatched origin"
 		}
 		originURL, err := url.Parse(strings.TrimSpace(origins[0]))
 		if err != nil ||
 			(originURL.Scheme != "http" && originURL.Scheme != "https") ||
+			(r.TLS != nil && originURL.Scheme != "https") ||
 			originURL.User != nil ||
 			originURL.Host == "" ||
 			originURL.Path != "" ||
@@ -1193,6 +1293,21 @@ func validateSameOrigin(r *http.Request) string {
 			originURL.Fragment != "" ||
 			!strings.EqualFold(originURL.Host, r.Host) {
 			return "server rejects mismatched origin"
+		}
+	}
+	if len(sfsVals) == 0 && len(origins) == 0 {
+		if refs := r.Header.Values("Referer"); len(refs) > 0 {
+			if len(refs) > 1 {
+				return "server rejects mismatched origin"
+			}
+			refURL, err := url.Parse(strings.TrimSpace(refs[0]))
+			if err != nil ||
+				(refURL.Scheme != "http" && refURL.Scheme != "https") ||
+				(r.TLS != nil && refURL.Scheme != "https") ||
+				refURL.Host == "" ||
+				!strings.EqualFold(refURL.Host, r.Host) {
+				return "server rejects mismatched origin"
+			}
 		}
 	}
 	return ""

@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -901,5 +903,326 @@ func TestRepairReturnsLastReportedPointMs(t *testing.T) {
 	_, repairPoint := pairWithNewKey()
 	if repairPoint != reportEndMs {
 		t.Fatalf("re-pair last_reported_point_ms = %d, want %d", repairPoint, reportEndMs)
+	}
+}
+
+func TestUnsignedPingRejectedForPairedDeviceAndCanonicalClockDrift(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "ping-sec.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close sqlite: %v", cerr)
+		}
+	})
+
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// 1. Unpaired pre-pairing ping succeeds with paired_verified=false.
+	preReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pair-ping", nil)
+	preReq.Header.Set("X-Client-Cert-CN", "cn-ping")
+	preRec := httptest.NewRecorder()
+	h.ServeHTTP(preRec, preReq)
+	if preRec.Code != http.StatusOK {
+		t.Fatalf("unpaired ping: got %d %s", preRec.Code, preRec.Body.String())
+	}
+
+	// 2. Pair kid-pair-ping.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", nil))
+	var startResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	pairCanonical := deviceauth.CanonicalPairPayload("kid-pair-ping", deviceauth.HashToken(startResp.PairingToken), nowMs, deviceauth.SHA256Hex(spkiDER))
+	pairDigest := sha256.Sum256(pairCanonical)
+	pairSig, err := ecdsa.SignASN1(rand.Reader, priv, pairDigest[:])
+	if err != nil {
+		t.Fatalf("sign pair: %v", err)
+	}
+	pairBody, err := json.Marshal(model.PairRequest{
+		PairingToken:     startResp.PairingToken,
+		DeviceID:         "kid-pair-ping",
+		DeviceLabel:      "Kid Ping Phone",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spkiDER),
+		HardwareBacked:   true,
+		TimestampMs:      nowMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(pairSig),
+	})
+	if err != nil {
+		t.Fatalf("marshal pair: %v", err)
+	}
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", "cn-ping")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+
+	// 3. Unsigned ping against paired device (both by device_id and by CN alone) must return 401,
+	// record ping_unsigned, and NOT record a server_checkins row.
+	for _, target := range []string{"/ingest/v1/ping?device_id=kid-pair-ping", "/ingest/v1/ping"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("X-Client-Cert-CN", "cn-ping")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unsigned ping %s: got %d, want 401", target, rec.Code)
+		}
+	}
+	_, checkins, err := store.QueryHealth(context.Background(), "kid-pair-ping", nowMs-60000, nowMs+60000)
+	if err != nil {
+		t.Fatalf("QueryHealth: %v", err)
+	}
+	if len(checkins) != 0 {
+		t.Fatalf("unsigned ping recorded check-in for paired device: %+v", checkins)
+	}
+	unsignedEvents, err := store.ListTamperEventsFiltered(context.Background(), "kid-pair-ping", "ping_unsigned", 10)
+	if err != nil || len(unsignedEvents) != 2 {
+		t.Fatalf("expected 2 ping_unsigned events, got %+v err=%v", unsignedEvents, err)
+	}
+
+	// 4. Partial signature headers on /ping return 401 and log sig_missing / sig_invalid_device.
+	partialReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pair-ping", nil)
+	partialReq.Header.Set("X-Client-Cert-CN", "cn-ping")
+	partialReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	partialRec := httptest.NewRecorder()
+	h.ServeHTTP(partialRec, partialReq)
+	if partialRec.Code != http.StatusUnauthorized {
+		t.Fatalf("partial sig ping: got %d, want 401", partialRec.Code)
+	}
+	missingEvents, err := store.ListTamperEventsFiltered(context.Background(), "kid-pair-ping", "sig_missing", 10)
+	if err != nil || len(missingEvents) != 1 {
+		t.Fatalf("expected 1 sig_missing event, got %+v err=%v", missingEvents, err)
+	}
+
+	// 5. Signed ping with seq > math.MaxInt64 is rejected with 401 sig_invalid_seq.
+	overSeq := uint64(math.MaxInt64) + 1
+	overCanonical := deviceauth.CanonicalRequestPayload(http.MethodGet, "/ingest/v1/ping", "kid-pair-ping", nowMs, overSeq, deviceauth.SHA256Hex(nil))
+	overDigest := sha256.Sum256(overCanonical)
+	overSig, err := ecdsa.SignASN1(rand.Reader, priv, overDigest[:])
+	if err != nil {
+		t.Fatalf("sign overSeq: %v", err)
+	}
+	overReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pair-ping", nil)
+	overReq.Header.Set("X-Client-Cert-CN", "cn-ping")
+	overReq.Header.Set("X-PhoneMon-Device-Id", "kid-pair-ping")
+	overReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	overReq.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(overSeq, 10))
+	overReq.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(overSig))
+	overRec := httptest.NewRecorder()
+	h.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusUnauthorized {
+		t.Fatalf("over-MaxInt64 seq: got %d, want 401", overRec.Code)
+	}
+	seqEvents, err := store.ListTamperEventsFiltered(context.Background(), "kid-pair-ping", "sig_invalid_seq", 10)
+	if err != nil || len(seqEvents) != 1 {
+		t.Fatalf("expected 1 sig_invalid_seq event, got %+v err=%v", seqEvents, err)
+	}
+
+	// 6. Authenticated report rejected by 409 (clock drift, future data, backdated) still persists integrity_alerts.
+	signAndPostReport := func(batch model.ReportBatch, seq uint64) *httptest.ResponseRecorder {
+		raw, mErr := json.Marshal(batch)
+		if mErr != nil {
+			t.Fatalf("marshal report: %v", mErr)
+		}
+		canon := deviceauth.CanonicalRequestPayload(http.MethodPost, "/ingest/v1/report", batch.DeviceID, nowMs, seq, deviceauth.SHA256Hex(raw))
+		digest := sha256.Sum256(canon)
+		sig, sErr := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if sErr != nil {
+			t.Fatalf("sign report: %v", sErr)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", "cn-ping")
+		req.Header.Set("X-PhoneMon-Device-Id", batch.DeviceID)
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(sig))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// First accept a baseline report to set last_reported_point_ms.
+	if rec := signAndPostReport(model.ReportBatch{
+		BatchID: "b-base", DeviceID: "kid-pair-ping", SentAtMs: nowMs,
+		AppSessions: []model.AppSession{{ID: "a1", PackageName: "com.a", StartMs: nowMs - 60000, EndMs: nowMs, Category: "foreground"}},
+	}, 1); rec.Code != http.StatusOK {
+		t.Fatalf("baseline report failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Drift 409 preserves integrity alert.
+	if rec := signAndPostReport(model.ReportBatch{
+		BatchID: "b-drift", DeviceID: "kid-pair-ping", SentAtMs: nowMs - 10*60*1000,
+		IntegrityAlerts: []string{"alert-on-drift"},
+	}, 2); rec.Code != http.StatusConflict {
+		t.Fatalf("drift report: got %d, want 409", rec.Code)
+	}
+	// Future 409 preserves integrity alert.
+	if rec := signAndPostReport(model.ReportBatch{
+		BatchID: "b-future", DeviceID: "kid-pair-ping", SentAtMs: nowMs,
+		AppSessions:     []model.AppSession{{ID: "a-fut", PackageName: "com.a", StartMs: nowMs, EndMs: nowMs + 10*60*1000, Category: "foreground"}},
+		IntegrityAlerts: []string{"alert-on-future"},
+	}, 3); rec.Code != http.StatusConflict {
+		t.Fatalf("future report: got %d, want 409", rec.Code)
+	}
+	// Backdated 409 preserves integrity alert.
+	if rec := signAndPostReport(model.ReportBatch{
+		BatchID: "b-back", DeviceID: "kid-pair-ping", SentAtMs: nowMs,
+		AppSessions:     []model.AppSession{{ID: "a-back", PackageName: "com.a", StartMs: nowMs - 120000, EndMs: nowMs - 60000, Category: "foreground"}},
+		IntegrityAlerts: []string{"alert-on-backdate"},
+	}, 4); rec.Code != http.StatusConflict {
+		t.Fatalf("backdated report: got %d, want 409", rec.Code)
+	}
+
+	dbAlerts, err := store.ListTamperEventsFiltered(context.Background(), "kid-pair-ping", "db_integrity_tampered", 10)
+	if err != nil || len(dbAlerts) != 3 {
+		t.Fatalf("expected 3 preserved integrity alerts on 409s, got %+v err=%v", dbAlerts, err)
+	}
+}
+
+func TestConcurrentPairingTokenAndSequenceReplayRace(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "race.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close sqlite: %v", cerr)
+		}
+	})
+
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", nil))
+	var startResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	pairCanonical := deviceauth.CanonicalPairPayload("kid-race", deviceauth.HashToken(startResp.PairingToken), nowMs, deviceauth.SHA256Hex(spkiDER))
+	pairDigest := sha256.Sum256(pairCanonical)
+	pairSig, err := ecdsa.SignASN1(rand.Reader, priv, pairDigest[:])
+	if err != nil {
+		t.Fatalf("sign pair: %v", err)
+	}
+	pairBody, err := json.Marshal(model.PairRequest{
+		PairingToken:     startResp.PairingToken,
+		DeviceID:         "kid-race",
+		DeviceLabel:      "Race Phone",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spkiDER),
+		HardwareBacked:   true,
+		TimestampMs:      nowMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(pairSig),
+	})
+	if err != nil {
+		t.Fatalf("marshal pair: %v", err)
+	}
+
+	// Race 8 goroutines consuming the same one-time pairing token.
+	const workers = 8
+	var pairOK atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Client-Cert-CN", "cn-race")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				pairOK.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if pairOK.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent pairing to succeed, got %d", pairOK.Load())
+	}
+
+	// Race 8 goroutines submitting identical seq=1 signed reports.
+	reportBody, err := json.Marshal(model.ReportBatch{
+		BatchID:  "b-race-1",
+		DeviceID: "kid-race",
+		SentAtMs: nowMs,
+	})
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	canon := deviceauth.CanonicalRequestPayload(http.MethodPost, "/ingest/v1/report", "kid-race", nowMs, 1, deviceauth.SHA256Hex(reportBody))
+	digest := sha256.Sum256(canon)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign report: %v", err)
+	}
+	sigB64 := base64.StdEncoding.EncodeToString(sig)
+
+	var reportOK, reportConflict atomic.Int32
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(reportBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Client-Cert-CN", "cn-race")
+			req.Header.Set("X-PhoneMon-Device-Id", "kid-race")
+			req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+			req.Header.Set("X-PhoneMon-Seq", "1")
+			req.Header.Set("X-PhoneMon-Signature", sigB64)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				reportOK.Add(1)
+			case http.StatusConflict:
+				reportConflict.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if reportOK.Load() != 1 || reportConflict.Load() != workers-1 {
+		t.Fatalf("expected 1 OK and %d Conflict for racing seq=1, got OK=%d Conflict=%d",
+			workers-1, reportOK.Load(), reportConflict.Load())
 	}
 }

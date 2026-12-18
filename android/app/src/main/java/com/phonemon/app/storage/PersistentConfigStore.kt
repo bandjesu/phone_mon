@@ -1,5 +1,6 @@
 package com.phonemon.app.storage
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -24,7 +25,11 @@ class PersistentConfigStore(private val file: File) {
         val unlockPublicKeySpkiB64: String = "",
         val dbIntegritySeq: Long = 0L,
         val dbIntegrityDigest: String = "",
-        val usedUnlockNonces: Map<String, Long> = emptyMap()
+        val usedUnlockNonces: Map<String, Long> = emptyMap(),
+        val pendingIntegrityAlerts: List<String> = emptyList(),
+        val clockBaselineWallMs: Long = 0L,
+        val clockBaselineElapsedMs: Long = 0L,
+        val clockBaselineBootCount: Int = -1
     )
 
     fun load(): Snapshot? {
@@ -75,6 +80,13 @@ class PersistentConfigStore(private val file: File) {
             for ((nonce, ts) in s.usedUnlockNonces) {
                 noncesObj.put(nonce, ts)
             }
+            val alertsArr = JSONArray()
+            for (alert in s.pendingIntegrityAlerts) {
+                val trimmed = alert.trim()
+                if (trimmed.isNotEmpty()) {
+                    alertsArr.put(trimmed)
+                }
+            }
             return JSONObject()
                 .put("ingest_base_url", s.ingestBaseUrl)
                 .put("device_id", s.deviceId)
@@ -90,6 +102,10 @@ class PersistentConfigStore(private val file: File) {
                 .put("db_integrity_seq", s.dbIntegritySeq)
                 .put("db_integrity_digest", s.dbIntegrityDigest)
                 .put("used_unlock_nonces", noncesObj)
+                .put("pending_integrity_alerts", alertsArr)
+                .put("clock_baseline_wall_ms", s.clockBaselineWallMs)
+                .put("clock_baseline_elapsed_ms", s.clockBaselineElapsedMs)
+                .put("clock_baseline_boot_count", s.clockBaselineBootCount)
                 .toString()
         }
 
@@ -105,6 +121,16 @@ class PersistentConfigStore(private val file: File) {
                     val v = noncesObj.optLong(k, 0L)
                     if (k.isNotBlank() && v > 0L) {
                         nonces[k] = v
+                    }
+                }
+            }
+            val alerts = mutableListOf<String>()
+            val alertsArr = obj.optJSONArray("pending_integrity_alerts")
+            if (alertsArr != null) {
+                for (i in 0 until alertsArr.length()) {
+                    val item = alertsArr.optString(i, "").trim()
+                    if (item.isNotEmpty()) {
+                        alerts.add(item)
                     }
                 }
             }
@@ -127,7 +153,11 @@ class PersistentConfigStore(private val file: File) {
                 unlockPublicKeySpkiB64 = obj.optString("unlock_public_key_spki_b64", "").trim(),
                 dbIntegritySeq = obj.optLong("db_integrity_seq", 0L).coerceAtLeast(0L),
                 dbIntegrityDigest = obj.optString("db_integrity_digest", ""),
-                usedUnlockNonces = nonces
+                usedUnlockNonces = nonces,
+                pendingIntegrityAlerts = alerts,
+                clockBaselineWallMs = obj.optLong("clock_baseline_wall_ms", 0L).coerceAtLeast(0L),
+                clockBaselineElapsedMs = obj.optLong("clock_baseline_elapsed_ms", 0L).coerceAtLeast(0L),
+                clockBaselineBootCount = obj.optInt("clock_baseline_boot_count", -1)
             )
         }
     }

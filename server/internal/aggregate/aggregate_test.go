@@ -521,3 +521,213 @@ func TestAttachMissedCheckinsAndTamperEvents(t *testing.T) {
 		t.Fatalf("unexpected Buckets[4].TamperEvents: %+v", summary.Buckets[4].TamperEvents)
 	}
 }
+
+func TestMultiDeviceProfileMissedCheckinsAndHealth(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+	const hourMs int64 = 60 * minMs
+
+	summary := BuildTimeline(base, base+4*hourMs, 15, nil, nil, nil)
+
+	// Device A sends heartbeats and check-ins every 15m across the full 4-hour window.
+	// Device B checks in only at base and then goes silent for 4 hours.
+	var hbs []model.Heartbeat
+	var checkins []model.ServerCheckin
+	for m := int64(0); m <= 240; m += 15 {
+		ts := base + m*minMs
+		hbs = append(hbs, model.Heartbeat{
+			DeviceID:                  "dev-a",
+			TimestampMs:               ts,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+		})
+		if ts < base+4*hourMs {
+			checkins = append(checkins, model.ServerCheckin{DeviceID: "dev-a", ReceivedAtMs: ts})
+		}
+	}
+	hbs = append(hbs, model.Heartbeat{
+		DeviceID:                  "dev-b",
+		TimestampMs:               base,
+		UsageAccessGranted:        true,
+		NotificationAccessGranted: true,
+		AccessibilityEnabled:      true,
+		BatteryOptIgnored:         true,
+		ReportIntervalMinutes:     15,
+	})
+	checkins = append(checkins, model.ServerCheckin{DeviceID: "dev-b", ReceivedAtMs: base})
+
+	AttachHealth(&summary, hbs, checkins)
+	AttachMissedCheckins(&summary, hbs, checkins, base+4*hourMs)
+
+	// Bucket 0 [0..15m) is covered by both dev-a and dev-b (grace +5m overlaps bucket 0).
+	// Buckets 1..15 lack dev-b coverage and must be marked missing even though dev-a is alive.
+	if summary.Buckets[0].Status != "alive" {
+		t.Fatalf("Buckets[0].Status = %q, want alive", summary.Buckets[0].Status)
+	}
+	if summary.MissingBuckets < 15 {
+		t.Fatalf("MissingBuckets = %d, want at least 15 when dev-b goes silent", summary.MissingBuckets)
+	}
+	// Device B missed check-ins at +15m, +30m, ..., +225m (15 misses before 240m - 5m leeway).
+	if summary.TotalMissedCheckins != 15 {
+		t.Fatalf("TotalMissedCheckins = %d, want 15", summary.TotalMissedCheckins)
+	}
+	if !summary.Buckets[1].MissedCheckin || !summary.Buckets[15].MissedCheckin {
+		t.Fatalf("expected buckets 1 and 15 to flag missed check-in for silent dev-b")
+	}
+}
+
+func TestAttachMissedCheckinsWindowStartAndFullWindowSilence(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	t.Run("prior checkin before window start detects window-start silence", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 15, nil, nil, nil)
+		hbs := []model.Heartbeat{{DeviceID: "d1", TimestampMs: base - 30*minMs, ReportIntervalMinutes: 15}}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "d1", ReceivedAtMs: base - 30*minMs},
+			{DeviceID: "d1", ReceivedAtMs: base + 30*minMs},
+		}
+		AttachMissedCheckins(&summary, hbs, checkins, base+40*minMs)
+		// Expected at -15m (before window), 0m (in bucket 0), +15m (in bucket 1).
+		if summary.TotalMissedCheckins != 2 {
+			t.Fatalf("TotalMissedCheckins = %d, want 2", summary.TotalMissedCheckins)
+		}
+		if !summary.Buckets[0].MissedCheckin || !summary.Buckets[1].MissedCheckin {
+			t.Fatalf("expected buckets 0 and 1 to be marked missed")
+		}
+	})
+
+	t.Run("prior checkin with zero in-window checkins detects full-window silence", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 15, nil, nil, nil)
+		hbs := []model.Heartbeat{{DeviceID: "d1", TimestampMs: base - 60*minMs, ReportIntervalMinutes: 15}}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "d1", ReceivedAtMs: base - 60*minMs},
+		}
+		AttachMissedCheckins(&summary, hbs, checkins, base+60*minMs)
+		// Expected in-window at 0m, +15m, +30m, +45m (all have expected+5m < 60m).
+		if summary.TotalMissedCheckins != 4 {
+			t.Fatalf("TotalMissedCheckins = %d, want 4", summary.TotalMissedCheckins)
+		}
+		for i := 0; i < 4; i++ {
+			if !summary.Buckets[i].MissedCheckin {
+				t.Fatalf("expected Buckets[%d].MissedCheckin = true", i)
+			}
+		}
+	})
+}
+
+func TestAttachMissedCheckinsPerGapIntervalPreventsRetroactiveHiding(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+	const hourMs int64 = 60 * minMs
+
+	summary := BuildTimeline(base, base+13*hourMs, 60, nil, nil, nil)
+	// At base, device reports 15m interval. After 12 hours of silence, device sends a 1440m heartbeat.
+	hbs := []model.Heartbeat{
+		{DeviceID: "d1", TimestampMs: base, ReportIntervalMinutes: 15},
+		{DeviceID: "d1", TimestampMs: base + 12*hourMs, ReportIntervalMinutes: 1440},
+	}
+	checkins := []model.ServerCheckin{
+		{DeviceID: "d1", ReceivedAtMs: base},
+		{DeviceID: "d1", ReceivedAtMs: base + 12*hourMs},
+	}
+	AttachMissedCheckins(&summary, hbs, checkins, base+13*hourMs)
+	// Gap [base, base+12h] uses the 15m interval active at base -> 47 missed check-ins.
+	// Gap [base+12h, base+13h] uses the 1440m interval active at base+12h -> 0 missed check-ins.
+	if summary.TotalMissedCheckins != 47 {
+		t.Fatalf("TotalMissedCheckins = %d, want 47", summary.TotalMissedCheckins)
+	}
+}
+
+func TestAttachMissedCheckinsLeewayBoundaryAndFutureClamping(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	t.Run("exact leeway 15m+5m is not missed", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		checkins := []model.ServerCheckin{
+			{DeviceID: "d1", ReceivedAtMs: base},
+			{DeviceID: "d1", ReceivedAtMs: base + 20*minMs},
+		}
+		AttachMissedCheckins(&summary, nil, checkins, base+20*minMs)
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0 at exact 20m boundary", summary.TotalMissedCheckins)
+		}
+	})
+
+	t.Run("15m+5m+1ms is missed", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		checkins := []model.ServerCheckin{
+			{DeviceID: "d1", ReceivedAtMs: base},
+			{DeviceID: "d1", ReceivedAtMs: base + 20*minMs + 1},
+		}
+		AttachMissedCheckins(&summary, nil, checkins, base+20*minMs+1)
+		if summary.TotalMissedCheckins != 1 {
+			t.Fatalf("TotalMissedCheckins = %d, want 1 at 20m+1ms boundary", summary.TotalMissedCheckins)
+		}
+	})
+
+	t.Run("future nowMs clamps horizon so future buckets are not flagged", func(t *testing.T) {
+		summary := BuildTimeline(base, base+120*minMs, 15, nil, nil, nil)
+		checkins := []model.ServerCheckin{
+			{DeviceID: "d1", ReceivedAtMs: base},
+		}
+		// nowMs is only +10m after base, so no check-in is overdue yet even though window ends at +120m.
+		AttachMissedCheckins(&summary, nil, checkins, base+10*minMs)
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0 when clamped by nowMs", summary.TotalMissedCheckins)
+		}
+	})
+}
+
+func TestAttachHealthAllDisabledPermissionsAndTamperBoundaries(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	summary := BuildTimeline(base, base+15*minMs, 5, nil, nil, nil)
+	hbs := []model.Heartbeat{{
+		DeviceID:                  "d1",
+		TimestampMs:               base + 15*minMs,
+		UsageAccessGranted:        false,
+		NotificationAccessGranted: false,
+		AccessibilityEnabled:      false,
+		BatteryOptIgnored:         false,
+		ReportIntervalMinutes:     15,
+	}}
+	AttachHealth(&summary, hbs, nil)
+	if summary.DegradedBuckets != 3 {
+		t.Fatalf("DegradedBuckets = %d, want 3", summary.DegradedBuckets)
+	}
+	wantPerms := []string{"accessibility", "battery_opt", "notifications", "usage"}
+	for i, b := range summary.Buckets {
+		if len(b.DisabledPermissions) != len(wantPerms) {
+			t.Fatalf("Buckets[%d].DisabledPermissions = %v, want %v", i, b.DisabledPermissions, wantPerms)
+		}
+		for j, p := range wantPerms {
+			if b.DisabledPermissions[j] != p {
+				t.Fatalf("Buckets[%d].DisabledPermissions[%d] = %q, want %q", i, j, b.DisabledPermissions[j], p)
+			}
+		}
+	}
+
+	// Tamper event boundaries: start-1 (excluded), start (included), end-1 (included), end (excluded).
+	events := []model.TamperEvent{
+		{ID: 1, DeviceID: "d1", TimestampMs: base - 1, EventType: "before"},
+		{ID: 2, DeviceID: "d1", TimestampMs: base, EventType: "at_start"},
+		{ID: 3, DeviceID: "d1", TimestampMs: base + 15*minMs - 1, EventType: "before_end"},
+		{ID: 4, DeviceID: "d1", TimestampMs: base + 15*minMs, EventType: "at_end"},
+	}
+	AttachTamperEvents(&summary, events)
+	if summary.TotalTamperEvents != 2 {
+		t.Fatalf("TotalTamperEvents = %d, want 2", summary.TotalTamperEvents)
+	}
+	if len(summary.Buckets[0].TamperEvents) != 1 || summary.Buckets[0].TamperEvents[0].EventType != "at_start" {
+		t.Fatalf("unexpected Buckets[0].TamperEvents: %+v", summary.Buckets[0].TamperEvents)
+	}
+	if len(summary.Buckets[2].TamperEvents) != 1 || summary.Buckets[2].TamperEvents[0].EventType != "before_end" {
+		t.Fatalf("unexpected Buckets[2].TamperEvents: %+v", summary.Buckets[2].TamperEvents)
+	}
+}

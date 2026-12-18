@@ -1,16 +1,26 @@
-// Minimal ISO/IEC 18004 QR Code generator (Byte mode, EC Level M, Versions 1-12) rendering crisp SVG.
-// Zero external dependencies so strict Content-Security-Policy (default-src 'self') stays intact.
+// Minimal ISO/IEC 18004 QR Code generator (Byte mode, EC Level M, Versions 1-12) that outputs SVG.
+// Zero external dependencies keep strict Content-Security-Policy (default-src 'self') intact.
 
 interface PhoneMonQRModule {
-  renderSvg(text: string, pixelSize?: number): string;
+  renderSvg(text: string, pixelSize?: number, ariaLabel?: string): string;
 }
 
 interface Window {
   PhoneMonQR?: PhoneMonQRModule;
 }
 
-(function (global: Window): void {
-  'use strict';
+((global: typeof globalThis & Window): void => {
+  const ATTR_ESCAPE_MAP: Readonly<Record<string, string>> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  };
+
+  function escapeAttr(val: string): string {
+    return val.replace(/[&<>"']/g, (c) => ATTR_ESCAPE_MAP[c] ?? c);
+  }
 
   type VersionSpec = readonly [
     totalCodewords: number,
@@ -93,8 +103,9 @@ interface Window {
     for (let i = 0; i < degree; i++) {
       const next: number[] = new Array<number>(poly.length + 1).fill(0);
       for (let j = 0; j < poly.length; j++) {
-        next[j] ^= poly[j];
-        next[j + 1] ^= gfMul(poly[j], root);
+        const coeff = poly[j] ?? 0;
+        next[j] = (next[j] ?? 0) ^ coeff;
+        next[j + 1] = (next[j + 1] ?? 0) ^ gfMul(coeff, root);
       }
       poly = next;
       root = gfMul(root, 2);
@@ -107,10 +118,10 @@ interface Window {
     const rem: number[] = new Array<number>(ecLen).fill(0);
     for (let i = 0; i < data.length; i++) {
       const head = rem.shift() ?? 0;
-      const factor = data[i] ^ head;
+      const factor = (data[i] ?? 0) ^ head;
       rem.push(0);
       for (let j = 0; j < ecLen; j++) {
-        rem[j] ^= gfMul(gen[j + 1], factor);
+        rem[j] = (rem[j] ?? 0) ^ gfMul(gen[j + 1] ?? 0, factor);
       }
     }
     return rem;
@@ -163,14 +174,14 @@ interface Window {
     const data: number[] = [];
     for (let i = 0; i < bits.length; i += 8) {
       let b = 0;
-      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      for (let j = 0; j < 8; j++) b = (b << 1) | (bits[i + j] ?? 0);
       data.push(b);
     }
 
-    const padBytes = [0xec, 0x11];
+    const padBytes = [0xec, 0x11] as const;
     let padIdx = 0;
     while (data.length < dataCap) {
-      data.push(padBytes[padIdx % 2]);
+      data.push(padBytes[padIdx % 2] ?? 0xec);
       padIdx++;
     }
 
@@ -200,12 +211,14 @@ interface Window {
     const maxDataLen = Math.max(g1Size, g2Size);
     for (let i = 0; i < maxDataLen; i++) {
       for (const blk of dataBlocks) {
-        if (i < blk.length) result.push(blk[i]);
+        const v = blk[i];
+        if (v !== undefined) result.push(v);
       }
     }
     for (let i = 0; i < ecPerBlock; i++) {
       for (const blk of ecBlocks) {
-        result.push(blk[i]);
+        const v = blk[i];
+        if (v !== undefined) result.push(v);
       }
     }
     return result;
@@ -217,9 +230,11 @@ interface Window {
     const isFunc: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
 
     const setFunc = (r: number, c: number, dark: boolean): void => {
-      if (r >= 0 && r < size && c >= 0 && c < size) {
-        modules[r][c] = dark;
-        isFunc[r][c] = true;
+      const modRow = modules[r];
+      const funcRow = isFunc[r];
+      if (modRow && funcRow && c >= 0 && c < size) {
+        modRow[c] = dark;
+        funcRow[c] = true;
       }
     };
 
@@ -254,6 +269,7 @@ interface Window {
       for (let j = 0; j < pos.length; j++) {
         const r = pos[i];
         const c = pos[j];
+        if (r === undefined || c === undefined) continue;
         if ((i === 0 && j === 0) || (i === 0 && j === pos.length - 1) || (i === pos.length - 1 && j === 0)) {
           continue;
         }
@@ -303,15 +319,19 @@ interface Window {
       if (right === 6) right = 5;
       for (let step = 0; step < size; step++) {
         const r = upward ? size - 1 - step : step;
+        const funcRow = isFunc[r];
+        const modRow = modules[r];
+        if (!funcRow || !modRow) continue;
         for (let dx = 0; dx < 2; dx++) {
           const c = right - dx;
-          if (!isFunc[r][c]) {
+          if (!funcRow[c]) {
             let dark = false;
             if (bitIdx < totalBits) {
-              dark = ((codewords[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) === 1;
+              const cw = codewords[bitIdx >> 3] ?? 0;
+              dark = ((cw >> (7 - (bitIdx & 7))) & 1) === 1;
               bitIdx++;
             }
-            modules[r][c] = dark;
+            modRow[c] = dark;
           }
         }
       }
@@ -323,8 +343,11 @@ interface Window {
     const { size, modules, isFunc } = matrix;
     const out = modules.map((row) => row.slice());
     for (let r = 0; r < size; r++) {
+      const funcRow = isFunc[r];
+      const outRow = out[r];
+      if (!funcRow || !outRow) continue;
       for (let c = 0; c < size; c++) {
-        if (isFunc[r][c]) continue;
+        if (funcRow[c]) continue;
         let invert = false;
         switch (mask) {
           case 0: invert = (r + c) % 2 === 0; break;
@@ -337,21 +360,25 @@ interface Window {
           case 7: invert = (((r + c) % 2) + ((r * c) % 3)) % 2 === 0; break;
           default: break;
         }
-        if (invert) out[r][c] = !out[r][c];
+        if (invert) outRow[c] = !outRow[c];
       }
     }
 
     // Write format bits for mask.
-    const fmt = FORMAT_INFO_M[mask];
+    const fmt = FORMAT_INFO_M[mask] ?? 0;
     const fmtBit = (i: number): boolean => ((fmt >> i) & 1) === 1;
-    for (let i = 0; i <= 5; i++) out[8][i] = fmtBit(14 - i);
-    out[8][7] = fmtBit(8);
-    out[8][8] = fmtBit(7);
-    out[7][8] = fmtBit(6);
-    for (let i = 0; i <= 5; i++) out[5 - i][8] = fmtBit(5 - i);
+    const setOut = (r: number, c: number, v: boolean): void => {
+      const row = out[r];
+      if (row) row[c] = v;
+    };
+    for (let i = 0; i <= 5; i++) setOut(8, i, fmtBit(14 - i));
+    setOut(8, 7, fmtBit(8));
+    setOut(8, 8, fmtBit(7));
+    setOut(7, 8, fmtBit(6));
+    for (let i = 0; i <= 5; i++) setOut(5 - i, 8, fmtBit(5 - i));
 
-    for (let i = 0; i < 8; i++) out[8][size - 1 - i] = fmtBit(i);
-    for (let i = 0; i < 7; i++) out[size - 7 + i][8] = fmtBit(14 - i);
+    for (let i = 0; i < 8; i++) setOut(8, size - 1 - i, fmtBit(i));
+    for (let i = 0; i < 7; i++) setOut(size - 7 + i, 8, fmtBit(14 - i));
     return out;
   }
 
@@ -359,9 +386,11 @@ interface Window {
     const n = grid.length;
     let score = 0;
     for (let r = 0; r < n; r++) {
+      const row = grid[r];
+      if (!row) continue;
       let runLen = 1;
       for (let c = 1; c < n; c++) {
-        if (grid[r][c] === grid[r][c - 1]) {
+        if (row[c] === row[c - 1]) {
           runLen++;
         } else {
           if (runLen >= 5) score += 3 + (runLen - 5);
@@ -373,7 +402,7 @@ interface Window {
     for (let c = 0; c < n; c++) {
       let runLen = 1;
       for (let r = 1; r < n; r++) {
-        if (grid[r][c] === grid[r - 1][c]) {
+        if (grid[r]?.[c] === grid[r - 1]?.[c]) {
           runLen++;
         } else {
           if (runLen >= 5) score += 3 + (runLen - 5);
@@ -383,9 +412,12 @@ interface Window {
       if (runLen >= 5) score += 3 + (runLen - 5);
     }
     for (let r = 0; r < n - 1; r++) {
+      const row = grid[r];
+      const nextRow = grid[r + 1];
+      if (!row || !nextRow) continue;
       for (let c = 0; c < n - 1; c++) {
-        const v = grid[r][c];
-        if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) {
+        const v = row[c];
+        if (v === row[c + 1] && v === nextRow[c] && v === nextRow[c + 1]) {
           score += 3;
         }
       }
@@ -393,7 +425,7 @@ interface Window {
     return score;
   }
 
-  function renderSvg(text: string, pixelSize?: number): string {
+  function renderSvg(text: string, pixelSize?: number, ariaLabel?: string): string {
     const bytes = utf8Bytes(text);
     const version = chooseVersion(bytes.length);
     const codewords = buildCodewords(bytes, version);
@@ -420,16 +452,19 @@ interface Window {
     const total = n + quiet * 2;
     const parts: string[] = [];
     for (let r = 0; r < n; r++) {
+      const row = bestGrid[r];
+      if (!row) continue;
       for (let c = 0; c < n; c++) {
-        if (bestGrid[r][c]) {
+        if (row[c]) {
           parts.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
         }
       }
     }
     const dim = pixelSize || 200;
+    const labelText = ariaLabel?.trim() || 'Device pairing QR code';
     return (
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" ` +
-      `width="${dim}" height="${dim}" role="img" aria-label="Device pairing QR code" class="qr-svg">` +
+      `width="${dim}" height="${dim}" role="img" aria-label="${escapeAttr(labelText)}" class="qr-svg">` +
       `<rect width="${total}" height="${total}" fill="#ffffff"/>` +
       `<path d="${parts.join('')}" fill="#0f172a"/>` +
       `</svg>`
@@ -437,4 +472,4 @@ interface Window {
   }
 
   global.PhoneMonQR = { renderSvg };
-})(window);
+})(globalThis as typeof globalThis & Window);

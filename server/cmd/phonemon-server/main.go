@@ -94,6 +94,21 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	if fs.NArg() > 0 {
 		return serverConfig{}, usageError{err: fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))}
 	}
+	cfg.listenAddr = strings.TrimSpace(cfg.listenAddr)
+	if cfg.listenAddr == "" {
+		return serverConfig{}, usageError{err: errors.New("listen address must not be empty")}
+	}
+	if _, _, err := net.SplitHostPort(cfg.listenAddr); err != nil {
+		return serverConfig{}, usageError{err: fmt.Errorf("listen address must use host:port format: %w", err)}
+	}
+	cfg.dbPath = strings.TrimSpace(cfg.dbPath)
+	if cfg.dbPath == "" {
+		return serverConfig{}, usageError{err: errors.New("db path must not be empty")}
+	}
+	cfg.certHeader = strings.TrimSpace(cfg.certHeader)
+	if cfg.requireCertHeader && cfg.certHeader == "" {
+		return serverConfig{}, usageError{err: errors.New("cert-header must not be empty when require-cert-header is true")}
+	}
 	return cfg, nil
 }
 

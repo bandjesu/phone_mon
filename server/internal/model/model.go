@@ -14,6 +14,8 @@ const (
 	MaxHeartbeatsPerReport = 5000
 	MaxIntegrityAlerts     = 16
 	MaxSessionDurationMs   = 24 * 60 * 60 * 1000
+
+	maxFieldBytes = 256
 )
 
 var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
@@ -78,6 +80,7 @@ type HotspotSession struct {
 
 // Heartbeat records local permission status and device metadata.
 type Heartbeat struct {
+	DeviceID                  string `json:"device_id,omitempty"`
 	TimestampMs               int64  `json:"timestamp_ms"`
 	UsageAccessGranted        bool   `json:"usage_access_granted"`
 	NotificationAccessGranted bool   `json:"notification_access_granted"`
@@ -87,14 +90,14 @@ type Heartbeat struct {
 	AndroidSDK                int    `json:"android_sdk"`
 	DeviceModel               string `json:"device_model"`
 	ReportIntervalMinutes     int    `json:"report_interval_minutes,omitempty"`
-	Source                    string `json:"source,omitempty"` // "periodic", "boot", or "sync"
+	Source                    string `json:"source,omitempty"` // "periodic", "boot", "sync", or "manual"
 }
 
 // ServerCheckin records one live HTTP contact observed by the server.
 type ServerCheckin struct {
 	DeviceID     string `json:"device_id"`
 	ReceivedAtMs int64  `json:"received_at_ms"`
-	Endpoint     string `json:"endpoint"` // "report" or "ping"
+	Endpoint     string `json:"endpoint"` // "ping"
 	ClientCertCN string `json:"client_cert_cn,omitempty"`
 }
 
@@ -262,6 +265,12 @@ func (b *ReportBatch) Validate() error {
 		if strings.TrimSpace(s.PackageName) == "" {
 			return fmt.Errorf("app_sessions[%d]: package_name must not be empty", i)
 		}
+		if len(s.PackageName) > maxFieldBytes {
+			return fmt.Errorf("app_sessions[%d]: package_name must not exceed %d bytes", i, maxFieldBytes)
+		}
+		if len(s.AppLabel) > maxFieldBytes {
+			return fmt.Errorf("app_sessions[%d]: app_label must not exceed %d bytes", i, maxFieldBytes)
+		}
 		if s.Category != "foreground" && s.Category != "screen_on" {
 			return fmt.Errorf("app_sessions[%d]: category must be foreground or screen_on", i)
 		}
@@ -272,6 +281,18 @@ func (b *ReportBatch) Validate() error {
 		}
 		if strings.TrimSpace(s.PipPackage) == "" {
 			return fmt.Errorf("pip_sessions[%d]: pip_package must not be empty", i)
+		}
+		if len(s.PipPackage) > maxFieldBytes {
+			return fmt.Errorf("pip_sessions[%d]: pip_package must not exceed %d bytes", i, maxFieldBytes)
+		}
+		if len(s.PipAppLabel) > maxFieldBytes {
+			return fmt.Errorf("pip_sessions[%d]: pip_app_label must not exceed %d bytes", i, maxFieldBytes)
+		}
+		if len(s.UnderPackage) > maxFieldBytes {
+			return fmt.Errorf("pip_sessions[%d]: under_package must not exceed %d bytes", i, maxFieldBytes)
+		}
+		if len(s.UnderAppLabel) > maxFieldBytes {
+			return fmt.Errorf("pip_sessions[%d]: under_app_label must not exceed %d bytes", i, maxFieldBytes)
 		}
 		if s.Source != "accessibility" && s.Source != "media_overlap" {
 			return fmt.Errorf("pip_sessions[%d]: source must be accessibility or media_overlap", i)
@@ -284,6 +305,12 @@ func (b *ReportBatch) Validate() error {
 		if strings.TrimSpace(s.PackageName) == "" {
 			return fmt.Errorf("media_sessions[%d]: package_name must not be empty", i)
 		}
+		if len(s.PackageName) > maxFieldBytes {
+			return fmt.Errorf("media_sessions[%d]: package_name must not exceed %d bytes", i, maxFieldBytes)
+		}
+		if len(s.AppLabel) > maxFieldBytes {
+			return fmt.Errorf("media_sessions[%d]: app_label must not exceed %d bytes", i, maxFieldBytes)
+		}
 		if s.ScreenState != "locked" && s.ScreenState != "screen_on" {
 			return fmt.Errorf("media_sessions[%d]: screen_state must be locked or screen_on", i)
 		}
@@ -292,10 +319,10 @@ func (b *ReportBatch) Validate() error {
 		default:
 			return fmt.Errorf("media_sessions[%d]: audio_output is not valid", i)
 		}
-		if len(s.MediaTitle) > 256 {
+		if len(s.MediaTitle) > maxFieldBytes {
 			return fmt.Errorf("media_sessions[%d]: media_title must not exceed 256 characters", i)
 		}
-		if len(s.MediaArtist) > 256 {
+		if len(s.MediaArtist) > maxFieldBytes {
 			return fmt.Errorf("media_sessions[%d]: media_artist must not exceed 256 characters", i)
 		}
 	}
@@ -329,8 +356,25 @@ func validateHeartbeat(hb Heartbeat) error {
 	if hb.TimestampMs <= 0 {
 		return errors.New("timestamp_ms must be positive")
 	}
+	if hb.AndroidSDK < 0 {
+		return errors.New("android_sdk must not be negative")
+	}
 	if hb.ReportIntervalMinutes != 0 && (hb.ReportIntervalMinutes < 15 || hb.ReportIntervalMinutes > 1440) {
 		return errors.New("report_interval_minutes must be between 15 and 1440")
+	}
+	if len(hb.AppVersion) > maxFieldBytes {
+		return fmt.Errorf("app_version must not exceed %d bytes", maxFieldBytes)
+	}
+	if len(hb.DeviceModel) > maxFieldBytes {
+		return fmt.Errorf("device_model must not exceed %d bytes", maxFieldBytes)
+	}
+	if len(hb.Source) > maxFieldBytes {
+		return fmt.Errorf("source must not exceed %d bytes", maxFieldBytes)
+	}
+	switch hb.Source {
+	case "", "periodic", "boot", "sync", "manual":
+	default:
+		return errors.New("source must be periodic, boot, sync, or manual")
 	}
 	return nil
 }

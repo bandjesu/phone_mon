@@ -1193,3 +1193,354 @@ func TestOpenSQLiteRejectsSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestRenameAndDeleteDeviceClearsAllTables(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Rename and delete on unknown device return ErrNotFound.
+	if err := store.RenameDevice(ctx, "missing-dev", "New Label"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RenameDevice missing: got %v, want ErrNotFound", err)
+	}
+	if err := store.DeleteDevice(ctx, "missing-dev"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteDevice missing: got %v, want ErrNotFound", err)
+	}
+
+	// Populate all 10 device-scoped tables plus devices.
+	batch := sampleBatch("kid-del", "b-del-1", base)
+	batch.HotspotSessions = []model.HotspotSession{
+		{ID: "hs-1", StartMs: base, EndMs: base + 60000, Source: "broadcast"},
+	}
+	batch.IntegrityAlerts = []string{"sqlite checksum mismatch"}
+	if inserted, err := store.SaveBatch(ctx, batch, "cn-del", base+1000); err != nil || !inserted {
+		t.Fatalf("SaveBatch: inserted=%v err=%v", inserted, err)
+	}
+	if err := store.RecordServerCheckin(ctx, "kid-del", "ping", "cn-del", base+2000); err != nil {
+		t.Fatalf("RecordServerCheckin: %v", err)
+	}
+	if err := store.CreatePairingToken(ctx, "tok-hash-del", "kid-del", base, base+600000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-hash-del", "kid-del", "Orig", "cn-del", []byte("spki"), "fp", true, "", base+3000); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+	if err := store.CreatePairingToken(ctx, "tok-hash-del-2", "kid-del", base+4000, base+600000); err != nil {
+		t.Fatalf("CreatePairingToken 2: %v", err)
+	}
+
+	// Rename succeeds and updates label.
+	if err := store.RenameDevice(ctx, "kid-del", "Renamed Phone"); err != nil {
+		t.Fatalf("RenameDevice: %v", err)
+	}
+	devs, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devs) != 1 || devs[0].DeviceLabel != "Renamed Phone" {
+		t.Fatalf("unexpected devices after rename: %+v", devs)
+	}
+
+	// DeleteDevice removes device and all 10 related tables including pairing_tokens.
+	if err := store.DeleteDevice(ctx, "kid-del"); err != nil {
+		t.Fatalf("DeleteDevice: %v", err)
+	}
+	tables := []string{
+		"devices", "app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions",
+		"heartbeats", "server_checkins", "batches", "device_keys", "pairing_tokens", "tamper_events",
+	}
+	for _, tbl := range tables {
+		var count int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl+` WHERE device_id = ?`, "kid-del").Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if count != 0 {
+			t.Fatalf("table %s still has %d rows for deleted device", tbl, count)
+		}
+	}
+}
+
+func TestTamperQueriesFilteringAndLastReportedPoint(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Unknown device returns 0 last reported point and ErrNotFound for cert CN lookups.
+	pt, err := store.GetDeviceLastReportedPoint(ctx, "unknown-dev")
+	if err != nil || pt != 0 {
+		t.Fatalf("GetDeviceLastReportedPoint unknown: pt=%d err=%v", pt, err)
+	}
+	if _, err := store.GetDeviceCertCN(ctx, "unknown-dev"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetDeviceCertCN unknown: got %v, want ErrNotFound", err)
+	}
+	if _, err := store.ResolveDeviceByCertCN(ctx, "unknown-cn"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveDeviceByCertCN unknown: got %v, want ErrNotFound", err)
+	}
+
+	if err := store.UpsertProfile(ctx, "kid-prof", "Kid Profile", base); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	b1 := sampleBatch("dev-1", "b1", base)
+	b2 := sampleBatch("dev-2", "b2", base)
+	if _, err := store.SaveBatch(ctx, b1, "cn-1", base+1000); err != nil {
+		t.Fatalf("SaveBatch dev-1: %v", err)
+	}
+	if _, err := store.SaveBatch(ctx, b2, "cn-2", base+1000); err != nil {
+		t.Fatalf("SaveBatch dev-2: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "dev-1", "kid-prof"); err != nil {
+		t.Fatalf("AssignDeviceProfile dev-1: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "dev-2", "kid-prof"); err != nil {
+		t.Fatalf("AssignDeviceProfile dev-2: %v", err)
+	}
+
+	pt, err = store.GetDeviceLastReportedPoint(ctx, "dev-1")
+	if err != nil || pt != base+120000 {
+		t.Fatalf("GetDeviceLastReportedPoint dev-1: pt=%d err=%v, want %d", pt, err, base+120000)
+	}
+	cn, err := store.GetDeviceCertCN(ctx, "dev-1")
+	if err != nil || cn != "cn-1" {
+		t.Fatalf("GetDeviceCertCN dev-1: cn=%q err=%v", cn, err)
+	}
+	resolved, err := store.ResolveDeviceByCertCN(ctx, "cn-1")
+	if err != nil || resolved != "dev-1" {
+		t.Fatalf("ResolveDeviceByCertCN cn-1: resolved=%q err=%v", resolved, err)
+	}
+
+	// Record tamper events across boundaries and devices.
+	if err := store.RecordTamperEvent(ctx, "dev-1", "sig_invalid", "before window", base-1); err != nil {
+		t.Fatalf("RecordTamperEvent 1: %v", err)
+	}
+	if err := store.RecordTamperEvent(ctx, "dev-1", "ping_clock_drift", "in window start", base); err != nil {
+		t.Fatalf("RecordTamperEvent 2: %v", err)
+	}
+	if err := store.RecordTamperEvent(ctx, "dev-2", "sig_invalid", "in window dev2", base+5000); err != nil {
+		t.Fatalf("RecordTamperEvent 3: %v", err)
+	}
+	if err := store.RecordTamperEvent(ctx, "dev-1", "sig_invalid", "at end excluded", base+10000); err != nil {
+		t.Fatalf("RecordTamperEvent 4: %v", err)
+	}
+
+	devEvents, err := store.QueryTamperEvents(ctx, "dev-1", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryTamperEvents: %v", err)
+	}
+	if len(devEvents) != 1 || devEvents[0].EventType != "ping_clock_drift" {
+		t.Fatalf("QueryTamperEvents got %+v, want 1 ping_clock_drift event", devEvents)
+	}
+
+	profEvents, err := store.QueryProfileTamperEvents(ctx, "kid-prof", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryProfileTamperEvents: %v", err)
+	}
+	if len(profEvents) != 2 {
+		t.Fatalf("QueryProfileTamperEvents got %d events, want 2: %+v", len(profEvents), profEvents)
+	}
+
+	filtered, err := store.ListTamperEventsFiltered(ctx, "dev-1", "sig_invalid", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered: %v", err)
+	}
+	if len(filtered) != 2 {
+		t.Fatalf("ListTamperEventsFiltered got %d events, want 2", len(filtered))
+	}
+	limited, err := store.ListTamperEventsFiltered(ctx, "", "", 1)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered limit 1: %v", err)
+	}
+	if len(limited) != 1 {
+		t.Fatalf("ListTamperEventsFiltered limit 1 got %d events", len(limited))
+	}
+}
+
+func TestAtomicIntegrityAlertsCompletePairingPreservesLabelAndRollback(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// 1. SaveBatch atomically stores integrity_alerts. Duplicate retry does not duplicate them.
+	b1 := sampleBatch("kid-atom", "b-atom-1", base)
+	b1.IntegrityAlerts = []string{"  corrupt wal header  "}
+	if inserted, err := store.SaveBatch(ctx, b1, "cn-atom", base+1000); err != nil || !inserted {
+		t.Fatalf("SaveBatch 1: inserted=%v err=%v", inserted, err)
+	}
+	if inserted, err := store.SaveBatch(ctx, b1, "cn-atom", base+2000); err != nil || inserted {
+		t.Fatalf("SaveBatch duplicate: inserted=%v err=%v", inserted, err)
+	}
+	alerts, err := store.ListTamperEventsFiltered(ctx, "kid-atom", "db_integrity_tampered", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered: %v", err)
+	}
+	if len(alerts) != 1 || alerts[0].Details != "corrupt wal header" {
+		t.Fatalf("expected 1 atomic integrity alert, got %+v", alerts)
+	}
+
+	// 2. Rename device, then CompletePairing must preserve operator label and last_reported_point_ms.
+	if err := store.RenameDevice(ctx, "kid-atom", "Operator Custom Label"); err != nil {
+		t.Fatalf("RenameDevice: %v", err)
+	}
+	if err := store.CreatePairingToken(ctx, "tok-atom", "kid-atom", base, base+600000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-atom", "kid-atom", "Android Default", "cn-atom", []byte("spki"), "fp", true, "", base+5000); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+	devs, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devs) != 1 || devs[0].DeviceLabel != "Operator Custom Label" {
+		t.Fatalf("CompletePairing overwrote operator label: %+v", devs)
+	}
+	pt, err := store.GetDeviceLastReportedPoint(ctx, "kid-atom")
+	if err != nil || pt != base+120000 {
+		t.Fatalf("CompletePairing altered last_reported_point_ms: got %d, want %d", pt, base+120000)
+	}
+
+	// 3. SaveSignedBatch rolls back last_seq on ErrBackdatedReport and ErrDeviceOwnerMismatch.
+	backdated := model.ReportBatch{
+		BatchID:  "b-backdated",
+		DeviceID: "kid-atom",
+		SentAtMs: base + 400000,
+		AppSessions: []model.AppSession{{
+			ID: "a-old", PackageName: "com.a", StartMs: base, EndMs: base + 100000, Category: "foreground",
+		}},
+	}
+	if _, err := store.SaveSignedBatch(ctx, backdated, "cn-atom", base+400000, 5); !errors.Is(err, ErrBackdatedReport) {
+		t.Fatalf("expected ErrBackdatedReport, got %v", err)
+	}
+	keyRec, err := store.GetDeviceKey(ctx, "kid-atom")
+	if err != nil || keyRec.LastSeq != 0 {
+		t.Fatalf("last_seq was not rolled back on ErrBackdatedReport: keyRec=%+v err=%v", keyRec, err)
+	}
+
+	validNext := model.ReportBatch{
+		BatchID:  "b-wrong-cn",
+		DeviceID: "kid-atom",
+		SentAtMs: base + 500000,
+		AppSessions: []model.AppSession{{
+			ID: "a-new", PackageName: "com.a", StartMs: base + 300000, EndMs: base + 500000, Category: "foreground",
+		}},
+	}
+	if _, err := store.SaveSignedBatch(ctx, validNext, "cn-other", base+500000, 6); !errors.Is(err, ErrDeviceOwnerMismatch) {
+		t.Fatalf("expected ErrDeviceOwnerMismatch, got %v", err)
+	}
+	keyRec, err = store.GetDeviceKey(ctx, "kid-atom")
+	if err != nil || keyRec.LastSeq != 0 {
+		t.Fatalf("last_seq was not rolled back on ErrDeviceOwnerMismatch: keyRec=%+v err=%v", keyRec, err)
+	}
+
+	// 4. Backdated StartMs detection: StartMs < cutoff - 2h logs report_backdated_start without rejecting.
+	const hourMs int64 = 60 * 60 * 1000
+	cutoff := base + 5*hourMs
+	advanceBatch := model.ReportBatch{
+		BatchID:  "b-advance",
+		DeviceID: "kid-atom",
+		SentAtMs: cutoff,
+		AppSessions: []model.AppSession{{
+			ID: "a-adv", PackageName: "com.a", StartMs: cutoff - 60000, EndMs: cutoff, Category: "foreground",
+		}},
+	}
+	if _, err := store.SaveSignedBatch(ctx, advanceBatch, "cn-atom", cutoff, 1); err != nil {
+		t.Fatalf("SaveSignedBatch advance: %v", err)
+	}
+
+	// Legitimate 90m continuous session (StartMs >= cutoff - 2h) must NOT trigger report_backdated_start.
+	legitSpan := model.ReportBatch{
+		BatchID:  "b-legit-span",
+		DeviceID: "kid-atom",
+		SentAtMs: cutoff + 60000,
+		MediaSessions: []model.MediaSession{{
+			ID: "m-legit", PackageName: "com.spotify", StartMs: cutoff - 90*60*1000, EndMs: cutoff + 60000, ScreenState: "locked", AudioOutput: "speaker",
+		}},
+	}
+	if _, err := store.SaveSignedBatch(ctx, legitSpan, "cn-atom", cutoff+60000, 2); err != nil {
+		t.Fatalf("SaveSignedBatch legitSpan: %v", err)
+	}
+	backStartEvents, err := store.ListTamperEventsFiltered(ctx, "kid-atom", "report_backdated_start", 10)
+	if err != nil || len(backStartEvents) != 0 {
+		t.Fatalf("expected 0 report_backdated_start for 90m span, got %+v err=%v", backStartEvents, err)
+	}
+
+	// Suspicious 3h backdated StartMs (StartMs < cutoff - 2h, EndMs >= cutoff) triggers detection.
+	suspiciousSpan := model.ReportBatch{
+		BatchID:  "b-suspicious-span",
+		DeviceID: "kid-atom",
+		SentAtMs: cutoff + 120000,
+		AppSessions: []model.AppSession{{
+			ID: "a-susp", PackageName: "com.a", StartMs: cutoff - 3*hourMs, EndMs: cutoff + 120000, Category: "foreground",
+		}},
+	}
+	if inserted, err := store.SaveSignedBatch(ctx, suspiciousSpan, "cn-atom", cutoff+120000, 3); err != nil || !inserted {
+		t.Fatalf("SaveSignedBatch suspiciousSpan: inserted=%v err=%v", inserted, err)
+	}
+	backStartEvents, err = store.ListTamperEventsFiltered(ctx, "kid-atom", "report_backdated_start", 10)
+	if err != nil || len(backStartEvents) != 1 {
+		t.Fatalf("expected 1 report_backdated_start event, got %+v err=%v", backStartEvents, err)
+	}
+}
+
+func TestQueryHealthIncludesPriorCheckinAndHeartbeatDeviceID(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	if err := store.UpsertProfile(ctx, "p-prior", "Prior Profile", base); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	for _, devID := range []string{"dev-p1", "dev-p2"} {
+		b := model.ReportBatch{
+			BatchID:  "b-" + devID,
+			DeviceID: devID,
+			SentAtMs: base,
+			Heartbeat: &model.Heartbeat{
+				TimestampMs: base + 5*minMs, ReportIntervalMinutes: 15,
+			},
+		}
+		if _, err := store.SaveBatch(ctx, b, "cn-"+devID, base); err != nil {
+			t.Fatalf("SaveBatch %s: %v", devID, err)
+		}
+		if err := store.AssignDeviceProfile(ctx, devID, "p-prior"); err != nil {
+			t.Fatalf("AssignDeviceProfile %s: %v", devID, err)
+		}
+	}
+
+	// Prior check-ins before window start (base) for both devices, plus one in-window for dev-p1 only.
+	if err := store.RecordServerCheckin(ctx, "dev-p1", "ping", "cn-dev-p1", base-45*minMs); err != nil {
+		t.Fatalf("checkin p1 older: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "dev-p1", "ping", "cn-dev-p1", base-15*minMs); err != nil {
+		t.Fatalf("checkin p1 prior: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "dev-p1", "ping", "cn-dev-p1", base+10*minMs); err != nil {
+		t.Fatalf("checkin p1 in-window: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "dev-p2", "ping", "cn-dev-p2", base-20*minMs); err != nil {
+		t.Fatalf("checkin p2 prior: %v", err)
+	}
+
+	hbs, checkins, err := store.QueryHealth(ctx, "dev-p1", base, base+60*minMs)
+	if err != nil {
+		t.Fatalf("QueryHealth: %v", err)
+	}
+	if len(hbs) != 1 || hbs[0].DeviceID != "dev-p1" {
+		t.Fatalf("expected heartbeat with DeviceID=dev-p1, got %+v", hbs)
+	}
+	if len(checkins) != 2 || checkins[0].ReceivedAtMs != base-15*minMs || checkins[1].ReceivedAtMs != base+10*minMs {
+		t.Fatalf("expected [prior, in-window] checkins, got %+v", checkins)
+	}
+
+	phbs, pcheckins, err := store.QueryProfileHealth(ctx, "p-prior", base, base+60*minMs)
+	if err != nil {
+		t.Fatalf("QueryProfileHealth: %v", err)
+	}
+	if len(phbs) != 2 || phbs[0].DeviceID == "" || phbs[1].DeviceID == "" {
+		t.Fatalf("expected 2 profile heartbeats with DeviceID populated, got %+v", phbs)
+	}
+	// Expect 2 priors (dev-p2 at -20m, dev-p1 at -15m) + 1 in-window (dev-p1 at +10m).
+	if len(pcheckins) != 3 {
+		t.Fatalf("expected 3 profile checkins (2 prior + 1 in-window), got %+v", pcheckins)
+	}
+}

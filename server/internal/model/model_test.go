@@ -164,3 +164,265 @@ func TestProfileValidation(t *testing.T) {
 		t.Fatalf("expected blank display name to fail")
 	}
 }
+
+func TestReportBatchValidateExtended(t *testing.T) {
+	baseBatch := func() ReportBatch {
+		return ReportBatch{
+			BatchID:  "batch-ext",
+			DeviceID: "kid-1",
+			SentAtMs: 1700000000000,
+		}
+	}
+	longStr := strings.Repeat("a", 257)
+	maxStr := strings.Repeat("a", 256)
+
+	cases := []struct {
+		name    string
+		mutate  func(*ReportBatch)
+		wantErr bool
+	}{
+		{
+			name: "valid hotspot session broadcast",
+			mutate: func(b *ReportBatch) {
+				b.HotspotSessions = []HotspotSession{{
+					ID:      "hs-1",
+					StartMs: 1700000000000,
+					EndMs:   1700000060000,
+					Source:  "broadcast",
+				}}
+			},
+		},
+		{
+			name: "valid hotspot session interface and notification",
+			mutate: func(b *ReportBatch) {
+				b.HotspotSessions = []HotspotSession{
+					{ID: "hs-1", StartMs: 1700000000000, EndMs: 1700000060000, Source: "interface"},
+					{ID: "hs-2", StartMs: 1700000060000, EndMs: 1700000120000, Source: "notification"},
+				}
+			},
+		},
+		{
+			name: "invalid hotspot source",
+			mutate: func(b *ReportBatch) {
+				b.HotspotSessions = []HotspotSession{{
+					ID:      "hs-bad",
+					StartMs: 1700000000000,
+					EndMs:   1700000060000,
+					Source:  "unknown",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid hotspot interval",
+			mutate: func(b *ReportBatch) {
+				b.HotspotSessions = []HotspotSession{{
+					ID:      "hs-bad",
+					StartMs: 1700000060000,
+					EndMs:   1700000000000,
+					Source:  "broadcast",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid integrity alerts at limit",
+			mutate: func(b *ReportBatch) {
+				b.IntegrityAlerts = make([]string, MaxIntegrityAlerts)
+				for i := range b.IntegrityAlerts {
+					b.IntegrityAlerts[i] = maxStr
+				}
+			},
+		},
+		{
+			name: "too many integrity alerts",
+			mutate: func(b *ReportBatch) {
+				b.IntegrityAlerts = make([]string, MaxIntegrityAlerts+1)
+				for i := range b.IntegrityAlerts {
+					b.IntegrityAlerts[i] = "alert"
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blank integrity alert",
+			mutate: func(b *ReportBatch) {
+				b.IntegrityAlerts = []string{"   "}
+			},
+			wantErr: true,
+		},
+		{
+			name: "integrity alert exceeds 256 bytes",
+			mutate: func(b *ReportBatch) {
+				b.IntegrityAlerts = []string{longStr}
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid heartbeat sources and bounds",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeats = []Heartbeat{
+					{TimestampMs: 1700000000000, AndroidSDK: 0, ReportIntervalMinutes: 15, Source: ""},
+					{TimestampMs: 1700000001000, AndroidSDK: 34, ReportIntervalMinutes: 1440, Source: "periodic", AppVersion: maxStr, DeviceModel: maxStr},
+					{TimestampMs: 1700000002000, AndroidSDK: 34, Source: "boot"},
+					{TimestampMs: 1700000003000, AndroidSDK: 34, Source: "sync"},
+					{TimestampMs: 1700000004000, AndroidSDK: 34, Source: "manual"},
+				}
+			},
+		},
+		{
+			name: "negative android_sdk",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, AndroidSDK: -1}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid heartbeat source",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, Source: "evil"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat report_interval_minutes below 15",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: 14}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat report_interval_minutes above 1440",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: 1441}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat app_version too long",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, AppVersion: longStr}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat device_model too long",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, DeviceModel: longStr}
+			},
+			wantErr: true,
+		},
+		{
+			name: "app_session package_name too long",
+			mutate: func(b *ReportBatch) {
+				b.AppSessions = []AppSession{{
+					ID: "a1", PackageName: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Category: "foreground",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "app_session app_label too long",
+			mutate: func(b *ReportBatch) {
+				b.AppSessions = []AppSession{{
+					ID: "a1", PackageName: "com.a", AppLabel: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Category: "foreground",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "pip_session pip_package too long",
+			mutate: func(b *ReportBatch) {
+				b.PipSessions = []PipSession{{
+					ID: "p1", PipPackage: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Source: "accessibility",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "pip_session pip_app_label too long",
+			mutate: func(b *ReportBatch) {
+				b.PipSessions = []PipSession{{
+					ID: "p1", PipPackage: "com.a", PipAppLabel: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Source: "accessibility",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "pip_session under_package too long",
+			mutate: func(b *ReportBatch) {
+				b.PipSessions = []PipSession{{
+					ID: "p1", PipPackage: "com.a", UnderPackage: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Source: "accessibility",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "pip_session under_app_label too long",
+			mutate: func(b *ReportBatch) {
+				b.PipSessions = []PipSession{{
+					ID: "p1", PipPackage: "com.a", UnderAppLabel: longStr, StartMs: 1700000000000, EndMs: 1700000060000, Source: "accessibility",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "media_session package_name too long",
+			mutate: func(b *ReportBatch) {
+				b.MediaSessions = []MediaSession{{
+					ID: "m1", PackageName: longStr, StartMs: 1700000000000, EndMs: 1700000060000, ScreenState: "locked", AudioOutput: "speaker",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "media_session app_label too long",
+			mutate: func(b *ReportBatch) {
+				b.MediaSessions = []MediaSession{{
+					ID: "m1", PackageName: "com.a", AppLabel: longStr, StartMs: 1700000000000, EndMs: 1700000060000, ScreenState: "locked", AudioOutput: "speaker",
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "media_session media_title at limit passes",
+			mutate: func(b *ReportBatch) {
+				b.MediaSessions = []MediaSession{{
+					ID: "m1", PackageName: "com.a", StartMs: 1700000000000, EndMs: 1700000060000, ScreenState: "locked", AudioOutput: "speaker", MediaTitle: maxStr, MediaArtist: maxStr,
+				}}
+			},
+		},
+		{
+			name: "media_session media_title too long",
+			mutate: func(b *ReportBatch) {
+				b.MediaSessions = []MediaSession{{
+					ID: "m1", PackageName: "com.a", StartMs: 1700000000000, EndMs: 1700000060000, ScreenState: "locked", AudioOutput: "speaker", MediaTitle: longStr,
+				}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "media_session media_artist too long",
+			mutate: func(b *ReportBatch) {
+				b.MediaSessions = []MediaSession{{
+					ID: "m1", PackageName: "com.a", StartMs: 1700000000000, EndMs: 1700000060000, ScreenState: "locked", AudioOutput: "speaker", MediaArtist: longStr,
+				}}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := baseBatch()
+			tc.mutate(&b)
+			err := b.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected validation error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+		})
+	}
+}

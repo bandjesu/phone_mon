@@ -2,7 +2,9 @@ package com.phonemon.app.security
 
 import com.phonemon.app.core.AppSessionRecord
 import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.HotspotSessionRecord
 import com.phonemon.app.core.MediaSessionRecord
+import com.phonemon.app.core.PipSessionRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -144,5 +146,119 @@ class DatabaseIntegrityTest {
         )
         assertNotEquals(v6DigestWithMeta, v6DigestWithoutMeta)
         assertNotEquals(v5DigestA, v6DigestWithoutMeta)
+    }
+
+    @Test
+    fun rejectsInvalidSequenceNullKeyInvalidDerAndFingerprintMismatch() {
+        val kp = generateKeyPair()
+        val seq = 3L
+        val digest = DatabaseIntegrity.computeStateDigest(seq, emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val sig = RequestSigner.signEcdsaSha256(kp.private, DatabaseIntegrity.canonicalSealPayload(seq, digest))
+        val fp = RequestSigner.keyFingerprint(kp.public.encoded)
+
+        val validWithFp = DatabaseIntegrity.verifySeal(
+            sealedSeq = seq,
+            expectedMinSeq = seq,
+            sealedDigestHex = digest,
+            actualDigestHex = digest,
+            signatureDer = sig,
+            publicKey = kp.public,
+            expectedKeyFingerprint = fp
+        )
+        assertTrue(validWithFp is DatabaseIntegrity.IntegrityResult.Valid)
+
+        for (badSeq in listOf(0L, -1L)) {
+            val res = DatabaseIntegrity.verifySeal(
+                sealedSeq = badSeq,
+                expectedMinSeq = 0L,
+                sealedDigestHex = digest,
+                actualDigestHex = digest,
+                signatureDer = sig,
+                publicKey = kp.public
+            )
+            assertTrue("Expected Tampered for seq=$badSeq", res is DatabaseIntegrity.IntegrityResult.Tampered)
+        }
+
+        val nullKey = DatabaseIntegrity.verifySeal(
+            sealedSeq = seq,
+            expectedMinSeq = seq,
+            sealedDigestHex = digest,
+            actualDigestHex = digest,
+            signatureDer = sig,
+            publicKey = null
+        )
+        assertTrue(nullKey is DatabaseIntegrity.IntegrityResult.Tampered)
+
+        val badDer = DatabaseIntegrity.verifySeal(
+            sealedSeq = seq,
+            expectedMinSeq = seq,
+            sealedDigestHex = digest,
+            actualDigestHex = digest,
+            signatureDer = byteArrayOf(0x01, 0x02, 0x03),
+            publicKey = kp.public
+        )
+        assertTrue(badDer is DatabaseIntegrity.IntegrityResult.Tampered)
+
+        val wrongFp = DatabaseIntegrity.verifySeal(
+            sealedSeq = seq,
+            expectedMinSeq = seq,
+            sealedDigestHex = digest,
+            actualDigestHex = digest,
+            signatureDer = sig,
+            publicKey = kp.public,
+            expectedKeyFingerprint = "0000000000000000"
+        )
+        assertTrue(wrongFp is DatabaseIntegrity.IntegrityResult.Tampered)
+    }
+
+    @Test
+    fun detectsTamperingAcrossPipHotspotMediaMetadataAndHeartbeatPermissions() {
+        val pip = PipSessionRecord("p1", "com.youtube", "YouTube", "com.whatsapp", "WhatsApp", 1_000L, 5_000L, "accessibility")
+        val hotspot = HotspotSessionRecord("h1", 1_000L, 10_000L, "broadcast")
+        val media = MediaSessionRecord("m1", "com.spotify", "Spotify", 1_000L, 20_000L, "locked", "earphones_bt", "Song A", "Artist A")
+        val hb = HeartbeatRecord(
+            timestampMs = 30_000L,
+            usageAccessGranted = true,
+            notificationAccessGranted = true,
+            accessibilityEnabled = true,
+            batteryOptIgnored = true,
+            appVersion = "1.0.0",
+            androidSdk = 35,
+            deviceModel = "Pixel"
+        )
+
+        val baseDigest = DatabaseIntegrity.computeStateDigest(1L, emptyList(), listOf(pip), listOf(media), listOf(hotspot), listOf(hb))
+
+        val pipTampered = DatabaseIntegrity.computeStateDigest(
+            1L, emptyList(), listOf(pip.copy(underPackage = "com.chrome")), listOf(media), listOf(hotspot), listOf(hb)
+        )
+        assertNotEquals(baseDigest, pipTampered)
+
+        val hotspotTampered = DatabaseIntegrity.computeStateDigest(
+            1L, emptyList(), listOf(pip), listOf(media), listOf(hotspot.copy(endMs = 11_000L)), listOf(hb)
+        )
+        assertNotEquals(baseDigest, hotspotTampered)
+
+        val titleTampered = DatabaseIntegrity.computeStateDigest(
+            1L, emptyList(), listOf(pip), listOf(media.copy(mediaTitle = "Song B")), listOf(hotspot), listOf(hb)
+        )
+        assertNotEquals(baseDigest, titleTampered)
+
+        val artistTampered = DatabaseIntegrity.computeStateDigest(
+            1L, emptyList(), listOf(pip), listOf(media.copy(mediaArtist = "Artist B")), listOf(hotspot), listOf(hb)
+        )
+        assertNotEquals(baseDigest, artistTampered)
+
+        for (tamperedHb in listOf(
+            hb.copy(usageAccessGranted = false),
+            hb.copy(notificationAccessGranted = false),
+            hb.copy(accessibilityEnabled = false),
+            hb.copy(batteryOptIgnored = false)
+        )) {
+            val hbTampered = DatabaseIntegrity.computeStateDigest(
+                1L, emptyList(), listOf(pip), listOf(media), listOf(hotspot), listOf(tamperedHb)
+            )
+            assertNotEquals(baseDigest, hbTampered)
+        }
     }
 }

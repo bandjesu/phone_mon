@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -1094,5 +1095,187 @@ func TestStartUnlockErrorMethodAndCSRFPaths(t *testing.T) {
 	errHandler.ServeHTTP(errRec, errReq)
 	if errRec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on unlock key load failure, got %d: %s", errRec.Code, errRec.Body.String())
+	}
+}
+
+func TestDevicesDeleteRenameAndTamperFilterAPI(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Seed a device.
+	batch := model.ReportBatch{
+		BatchID:     "b-api-1",
+		DeviceID:    "dev-api-1",
+		DeviceLabel: "Old Name",
+		SentAtMs:    nowMs,
+	}
+	if _, err := store.SaveBatch(context.Background(), batch, "cn-api", nowMs); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	// Rename: 400 invalid ID, 400 empty label, 404 unknown device, 200 success.
+	for _, body := range []string{
+		`{"device_id":"bad/id","device_label":"Valid"}`,
+		`{"device_id":"dev-api-1","device_label":"   "}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/rename", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("rename %s: got %d, want 400", body, rec.Code)
+		}
+	}
+	renNotFound := httptest.NewRequest(http.MethodPost, "/api/v1/devices/rename", strings.NewReader(`{"device_id":"missing","device_label":"Valid"}`))
+	renNotFound.Header.Set("Content-Type", "application/json")
+	renNotFoundRec := httptest.NewRecorder()
+	h.ServeHTTP(renNotFoundRec, renNotFound)
+	if renNotFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("rename missing: got %d, want 404", renNotFoundRec.Code)
+	}
+	renOK := httptest.NewRequest(http.MethodPost, "/api/v1/devices/rename", strings.NewReader(`{"device_id":"dev-api-1","device_label":"New Name"}`))
+	renOK.Header.Set("Content-Type", "application/json")
+	renOKRec := httptest.NewRecorder()
+	h.ServeHTTP(renOKRec, renOK)
+	if renOKRec.Code != http.StatusOK || !strings.Contains(renOKRec.Body.String(), `"New Name"`) {
+		t.Fatalf("rename ok: got %d %s", renOKRec.Code, renOKRec.Body.String())
+	}
+
+	// Tamper filtering: seed 3 events across 2 devices and 2 event types.
+	if err := store.RecordTamperEvent(context.Background(), "dev-api-1", "sig_invalid", "d1", nowMs); err != nil {
+		t.Fatalf("RecordTamperEvent 1: %v", err)
+	}
+	if err := store.RecordTamperEvent(context.Background(), "dev-api-1", "ping_unsigned", "d2", nowMs+1); err != nil {
+		t.Fatalf("RecordTamperEvent 2: %v", err)
+	}
+	if err := store.RecordTamperEvent(context.Background(), "dev-api-2", "sig_invalid", "d3", nowMs+2); err != nil {
+		t.Fatalf("RecordTamperEvent 3: %v", err)
+	}
+
+	// Invalid tamper query params return 400.
+	for _, q := range []string{"limit=0", "limit=501", "limit=abc", "device_id=bad/id", "event_type=bad/type"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tamper?"+q, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("/api/v1/tamper?%s: got %d, want 400", q, rec.Code)
+		}
+	}
+
+	// Valid filtered queries.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tamper?device_id=dev-api-1&event_type=ping_unsigned&limit=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered tamper: got %d %s", rec.Code, rec.Body.String())
+	}
+	var tamperResp struct {
+		Events []model.TamperEvent `json:"events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tamperResp); err != nil {
+		t.Fatalf("decode tamperResp: %v", err)
+	}
+	if len(tamperResp.Events) != 1 || tamperResp.Events[0].EventType != "ping_unsigned" {
+		t.Fatalf("unexpected filtered tamper events: %+v", tamperResp.Events)
+	}
+
+	// Delete device: 400 invalid, 404 missing, 200 success.
+	delBad := httptest.NewRecorder()
+	h.ServeHTTP(delBad, httptest.NewRequest(http.MethodDelete, "/api/v1/devices?device_id=bad/id", nil))
+	if delBad.Code != http.StatusBadRequest {
+		t.Fatalf("delete bad id: got %d, want 400", delBad.Code)
+	}
+	delMiss := httptest.NewRecorder()
+	h.ServeHTTP(delMiss, httptest.NewRequest(http.MethodDelete, "/api/v1/devices?device_id=missing", nil))
+	if delMiss.Code != http.StatusNotFound {
+		t.Fatalf("delete missing: got %d, want 404", delMiss.Code)
+	}
+	delOK := httptest.NewRecorder()
+	h.ServeHTTP(delOK, httptest.NewRequest(http.MethodDelete, "/api/v1/devices?device_id=dev-api-1", nil))
+	if delOK.Code != http.StatusOK || !strings.Contains(delOK.Body.String(), `"deleted"`) {
+		t.Fatalf("delete ok: got %d %s", delOK.Code, delOK.Body.String())
+	}
+}
+
+func TestCSRFRejectsHTTPOriginOnTLSAndMismatchedReferer(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{Store: store})
+
+	// 1. Over TLS, an http:// Origin matching the host must be rejected.
+	reqTLS := httptest.NewRequest(http.MethodPost, "https://dash.local/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"P1"}`))
+	reqTLS.TLS = &tls.ConnectionState{}
+	reqTLS.Host = "dash.local"
+	reqTLS.Header.Set("Content-Type", "application/json")
+	reqTLS.Header.Set("Origin", "http://dash.local")
+	recTLS := httptest.NewRecorder()
+	h.ServeHTTP(recTLS, reqTLS)
+	if recTLS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for http Origin on TLS, got %d", recTLS.Code)
+	}
+
+	// 2. When Sec-Fetch-Site and Origin are absent, a cross-origin Referer is rejected.
+	reqRefBad := httptest.NewRequest(http.MethodPost, "http://dash.local/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"P1"}`))
+	reqRefBad.Host = "dash.local"
+	reqRefBad.Header.Set("Content-Type", "application/json")
+	reqRefBad.Header.Set("Referer", "http://evil.example/attack")
+	recRefBad := httptest.NewRecorder()
+	h.ServeHTTP(recRefBad, reqRefBad)
+	if recRefBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Referer, got %d", recRefBad.Code)
+	}
+
+	// 3. Same-origin Referer without Origin/Sec-Fetch-Site is allowed.
+	reqRefOK := httptest.NewRequest(http.MethodPost, "http://dash.local/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"P1"}`))
+	reqRefOK.Host = "dash.local"
+	reqRefOK.Header.Set("Content-Type", "application/json")
+	reqRefOK.Header.Set("Referer", "http://dash.local/index.html")
+	recRefOK := httptest.NewRecorder()
+	h.ServeHTTP(recRefOK, reqRefOK)
+	if recRefOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin Referer, got %d: %s", recRefOK.Code, recRefOK.Body.String())
+	}
+}
+
+func TestCertMismatchCheckedBeforeClockDriftAndFutureData(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Seed device owned by cn-owner.
+	if _, err := store.SaveBatch(context.Background(), model.ReportBatch{
+		BatchID: "b-own", DeviceID: "victim-dev", SentAtMs: nowMs,
+	}, "cn-owner", nowMs); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	// Attacker with wrong cert sends a drifted report. Server must return 403 and skip report_clock_drift.
+	driftedBody, err := json.Marshal(model.ReportBatch{
+		BatchID: "b-spoof-drift", DeviceID: "victim-dev", SentAtMs: nowMs - 10*60*1000,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(driftedBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Cert-CN", "cn-attacker")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cert mismatch before clock drift, got %d: %s", rec.Code, rec.Body.String())
+	}
+	driftEvents, err := store.ListTamperEventsFiltered(context.Background(), "victim-dev", "report_clock_drift", 10)
+	if err != nil || len(driftEvents) != 0 {
+		t.Fatalf("attacker spoofed report_clock_drift event: %+v err=%v", driftEvents, err)
 	}
 }

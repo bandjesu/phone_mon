@@ -163,11 +163,6 @@ interface ApiErrorBody {
   error?: string;
 }
 
-interface DayRange {
-  start: number;
-  end: number;
-}
-
 interface DashboardSelection {
   kind: 'profile' | 'device';
   id: string;
@@ -209,15 +204,39 @@ const generateTokenBtn = requireElement<HTMLButtonElement>('generateTokenBtn');
 const generateUnlockBtn = requireElement<HTMLButtonElement>('generateUnlockBtn');
 const pairingTokenBox = requireElement<HTMLElement>('pairingTokenBox');
 
+function requireHelpers(): PhoneMonHelpersModule {
+  if (!window.PhoneMonHelpers) {
+    throw new Error('Missing required PhoneMonHelpers module');
+  }
+  return window.PhoneMonHelpers;
+}
+
+const H = requireHelpers();
+const {
+  classifyReportFreshness,
+  formatLastSeenText,
+  aggregateProfileFreshness,
+  isEmptyFutureBucket,
+  escapeHtml,
+  fmtDuration,
+  fmtIsoDateTime,
+  parseLocalDayRange,
+  shiftLocalISO,
+  validateAutoRefreshMinutes,
+  shouldPersistPairIngestUrl
+} = H;
+
 let devicesCache: DeviceSummary[] = [];
 let profilesCache: Profile[] = [];
 let tamperCache: TamperEvent[] = [];
 let tamperError = '';
+let directoryReqId = 0;
 let timelineAbort: AbortController | null = null;
 let autoRefreshTimer: number | null = null;
 
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
 const MIN_AUTO_REFRESH_MIN = 5;
+const MAX_AUTO_REFRESH_MIN = 480;
 const DEFAULT_AUTO_REFRESH_MIN = 15;
 const PREF_AUTO_REFRESH_MIN = 'phonemon_auto_refresh_min';
 const PREF_BUCKET_MINUTES = 'phonemon_bucket_minutes';
@@ -257,13 +276,12 @@ function defaultIngestUrl(): string {
 }
 
 function persistPairIngestUrl(rawUrl: string): void {
-  const cleaned = rawUrl.trim().replace(/\/+$/, '');
-  const defUrl = defaultIngestUrl();
-  if (!cleaned || (defUrl && cleaned.toLowerCase() === defUrl.toLowerCase())) {
+  const toStore = shouldPersistPairIngestUrl(rawUrl, defaultIngestUrl());
+  if (toStore === null) {
     removePref(PREF_PAIR_INGEST_URL);
     return;
   }
-  writePref(PREF_PAIR_INGEST_URL, cleaned);
+  writePref(PREF_PAIR_INGEST_URL, toStore);
 }
 
 function pad(n: number): string {
@@ -273,38 +291,6 @@ function pad(n: number): string {
 function todayLocalISO(): string {
   const d = new Date();
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-function fmtMinutes(totalMin: number): string {
-  if (!Number.isFinite(totalMin) || totalMin <= 0) return '0m';
-  const minsTotal = Math.round(totalMin);
-  if (minsTotal <= 59) return `${minsTotal}m`;
-  const d = Math.floor(minsTotal / 1440);
-  const h = Math.floor((minsTotal % 1440) / 60);
-  const m = minsTotal % 60;
-  const parts: string[] = [];
-  if (d > 0) parts.push(`${d}d`);
-  if (h > 0) parts.push(`${h}h`);
-  if (m > 0) parts.push(`${m}m`);
-  return parts.join(' ');
-}
-
-function fmtDuration(ms: number | undefined): string {
-  if (!ms || ms <= 0) return '0m';
-  const totalSec = Math.round(ms / 1000);
-  const d = Math.floor(totalSec / 86400);
-  const h = Math.floor((totalSec % 86400) / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (d > 0 || h > 0) {
-    const parts: string[] = [];
-    if (d > 0) parts.push(`${d}d`);
-    if (h > 0) parts.push(`${h}h`);
-    if (m > 0) parts.push(`${m}m`);
-    return parts.join(' ');
-  }
-  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
-  return `${s}s`;
 }
 
 function fmtClock(ms: number): string {
@@ -321,36 +307,12 @@ function fmtDateTime(ms: number, includeDate: boolean): string {
   return includeDate ? `${fmtShortDate(ms)} ${fmtClock(ms)}` : fmtClock(ms);
 }
 
-function shiftLocalISO(isoDate: string, deltaDays: number): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
-    return null;
-  }
-  const parts = isoDate.split('-').map(Number);
-  const d = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays, 0, 0, 0, 0);
-  if (!Number.isFinite(d.getTime())) {
-    return null;
-  }
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
 function syncDayNavButtons(): void {
   const today = todayLocalISO();
   dateInput.max = today;
   const atOrPastToday = dateInput.value >= today;
   nextDayBtn.disabled = atOrPastToday;
   nextDayBtn.title = atOrPastToday ? 'Already on today' : 'Next day';
-}
-
-const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-};
-
-function escapeHtml(str: string | number | null | undefined): string {
-  return String(str ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPE_MAP[c] ?? c);
 }
 
 function showError(msg: string): void {
@@ -366,28 +328,6 @@ function syncErrorBanner(): void {
   }
   errorBanner.textContent = '';
   errorBanner.hidden = true;
-}
-
-function parseLocalDayRange(value: string, rangeDays: number): DayRange | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return null;
-  }
-  const days = rangeDays === 7 ? 7 : 1;
-  const parts = value.split('-').map(Number);
-  const endDayStart = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
-  if (
-    endDayStart.getFullYear() !== parts[0] ||
-    endDayStart.getMonth() !== parts[1] - 1 ||
-    endDayStart.getDate() !== parts[2]
-  ) {
-    return null;
-  }
-  const start = new Date(parts[0], parts[1] - 1, parts[2] - (days - 1), 0, 0, 0, 0).getTime();
-  const end = new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).getTime();
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-    return null;
-  }
-  return { start, end };
 }
 
 function parseSelection(val: string): DashboardSelection | null {
@@ -411,12 +351,14 @@ async function parseErrorBody(res: Response): Promise<ApiErrorBody> {
 }
 
 async function loadDirectory(): Promise<void> {
+  const reqId = ++directoryReqId;
   try {
     const [devRes, profRes, tamperRes] = await Promise.all([
       fetch('/api/v1/devices'),
       fetch('/api/v1/profiles'),
       fetch('/api/v1/tamper')
     ]);
+    if (reqId !== directoryReqId) return;
     if (!devRes.ok) {
       showError(`The dashboard failed to load devices (HTTP ${devRes.status}).`);
       return;
@@ -426,10 +368,13 @@ async function loadDirectory(): Promise<void> {
       return;
     }
     const devData = (await devRes.json()) as DevicesResponse;
+    if (reqId !== directoryReqId) return;
     const profData = (await profRes.json()) as ProfilesResponse;
+    if (reqId !== directoryReqId) return;
     let tamperData: TamperResponse = { events: [] };
     if (tamperRes.ok) {
       tamperData = (await tamperRes.json()) as TamperResponse;
+      if (reqId !== directoryReqId) return;
       tamperError = '';
     } else {
       tamperError = `The dashboard failed to load tamper alerts (HTTP ${tamperRes.status}).`;
@@ -488,24 +433,9 @@ async function loadDirectory(): Promise<void> {
     renderProfileManager();
     renderPairingAndTamper();
   } catch {
+    if (reqId !== directoryReqId) return;
     showError('The dashboard failed to load devices and profiles. Check the server connection.');
   }
-}
-
-// Flag a device yellow after 1 missed check-in and red after 4 missed check-ins (with 5-minute leeway).
-// When the report status turns red, OK permission badges turn yellow to signal stale data.
-function classifyReportFreshness(lastSeenMs: number, reportIntervalMin: number): 'ok' | 'stale' | 'warn' {
-  const intervalMin = Math.max(15, reportIntervalMin || 15);
-  const intervalMs = intervalMin * 60 * 1000;
-  const leewayMs = 5 * 60 * 1000;
-  const ageMs = Date.now() - lastSeenMs;
-  if (ageMs > 4 * intervalMs + leewayMs) {
-    return 'warn';
-  }
-  if (ageMs > intervalMs + leewayMs) {
-    return 'stale';
-  }
-  return 'ok';
 }
 
 function renderHealthForSelection(sel: DashboardSelection | null): void {
@@ -525,14 +455,9 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
       el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
       return;
     }
-    const newestMs = Math.max(...devs.map((d) => d.last_seen_ms || 0));
-    const maxIntervalMin = Math.max(
-      15,
-      ...devs.map((d) => d.latest_heartbeat?.report_interval_minutes || 15)
-    );
-    const freshness = classifyReportFreshness(newestMs, maxIntervalMin);
-    const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
-    const seenText = seenAgoMin <= 1 ? 'just now' : `${fmtMinutes(seenAgoMin)} ago`;
+    const agg = aggregateProfileFreshness(devs);
+    const freshness = agg.freshness;
+    const seenText = formatLastSeenText(agg.newestMs);
     const allOk = (fn: (h: Heartbeat) => boolean): boolean =>
       devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
     const permPill = (ok: boolean, label: string): string => {
@@ -542,6 +467,15 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
     };
     let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) ` +
       `<span class="pill ${freshness}">Latest report: ${escapeHtml(seenText)}</span>`;
+    if (agg.overdueCount > 0) {
+      html += `<span class="pill warn">${agg.overdueCount} ${agg.overdueCount === 1 ? 'device' : 'devices'} overdue</span>`;
+    }
+    if (agg.staleCount > 0) {
+      html += `<span class="pill stale">${agg.staleCount} ${agg.staleCount === 1 ? 'device' : 'devices'} stale</span>`;
+    }
+    if (agg.unpairedCount > 0) {
+      html += `<span class="pill warn">${agg.unpairedCount} unpaired</span>`;
+    }
     html += permPill(allOk((h) => h.usage_access_granted), 'Usage');
     html += permPill(allOk((h) => h.notification_access_granted), 'Notifications');
     html += permPill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
@@ -557,8 +491,7 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
   }
   const hb = dev.latest_heartbeat;
   const freshness = classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
-  const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
-  const seenText = seenAgoMin <= 1 ? 'just now' : `${fmtMinutes(seenAgoMin)} ago`;
+  const seenText = formatLastSeenText(dev.last_seen_ms);
   const permPill = (ok: boolean, label: string): string => {
     const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
     const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
@@ -721,6 +654,17 @@ function renderPairingAndTamper(): void {
     keysWrap.appendChild(table);
   }
 
+  const tamperBadge = document.getElementById('tamperCountBadge');
+  if (tamperBadge) {
+    if (tamperCache.length > 0) {
+      tamperBadge.textContent = `${tamperCache.length} ${tamperCache.length === 1 ? 'alert' : 'alerts'}`;
+      tamperBadge.hidden = false;
+    } else {
+      tamperBadge.textContent = '';
+      tamperBadge.hidden = true;
+    }
+  }
+
   const tamperWrap = requireElement<HTMLElement>('tamperEventsWrap');
   if (tamperError) {
     tamperWrap.innerHTML = `<div class="empty">${escapeHtml(tamperError)}</div>`;
@@ -731,11 +675,17 @@ function renderPairingAndTamper(): void {
     return;
   }
   renderTable('tamperEventsWrap', tamperCache.slice(0, 20), ['Time', 'Device', 'Event', 'Details'], (ev) => [
-    fmtClock(ev.timestamp_ms),
+    fmtIsoDateTime(ev.timestamp_ms),
     `<span class="mono">${escapeHtml(ev.device_id)}</span>`,
     `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
     escapeHtml(ev.details)
   ]);
+  if (tamperCache.length > 20) {
+    const notice = document.createElement('div');
+    notice.className = 'metric-sub';
+    notice.textContent = `Showing 20 of ${tamperCache.length} recent alerts.`;
+    tamperWrap.appendChild(notice);
+  }
 }
 
 async function generatePairingToken(): Promise<void> {
@@ -823,11 +773,22 @@ async function generateUnlockQr(explicitDeviceId?: string): Promise<void> {
     syncErrorBanner();
     const exp = new Date(data.expires_at_ms).toLocaleTimeString();
     const scope = data.device_id ? `device ${escapeHtml(data.device_id)}` : 'any paired device';
-    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(data.qr_uri, 212) : '';
+    let qrSvg = '';
+    let qrWarning = '';
+    if (window.PhoneMonQR) {
+      try {
+        qrSvg = window.PhoneMonQR.renderSvg(data.qr_uri, 212, 'Settings unlock QR code');
+      } catch {
+        qrWarning = 'The unlock payload exceeds QR capacity.';
+      }
+    }
+    const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
+    const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
     pairingTokenBox.innerHTML =
-      `<div class="qr-frame">${qrSvg}</div>` +
+      qrBlock +
       `<div class="token-meta">` +
       `<p><strong>Settings Unlock QR</strong> for ${scope} (expires ${escapeHtml(exp)}, 3-minute window).</p>` +
+      qrWarningHtml +
       `<p>Scan this code in PhoneMon to unlock settings once. PhoneMon blocks reuse.</p>` +
       `</div>`;
     pairingTokenBox.hidden = false;
@@ -837,6 +798,12 @@ async function generateUnlockQr(explicitDeviceId?: string): Promise<void> {
 }
 
 async function revokeDevicePairing(deviceId: string): Promise<void> {
+  const confirmed = window.confirm(
+    `Unpair device "${deviceId}"? The device must pair again to send signed reports.`
+  );
+  if (!confirmed) {
+    return;
+  }
   try {
     const res = await fetch(`/api/v1/devices/pairing?device_id=${encodeURIComponent(deviceId)}`, {
       method: 'DELETE'
@@ -931,6 +898,12 @@ async function saveProfile(): Promise<void> {
 }
 
 async function deleteProfile(profileId: string): Promise<void> {
+  const confirmed = window.confirm(
+    `Delete profile "${profileId}"? Devices remain registered as unassigned.`
+  );
+  if (!confirmed) {
+    return;
+  }
   try {
     const res = await fetch(`/api/v1/profiles?profile_id=${encodeURIComponent(profileId)}`, {
       method: 'DELETE'
@@ -982,6 +955,10 @@ async function loadTimeline(): Promise<void> {
   const rangeDays = parseInt(rangeSelect.value, 10) === 7 ? 7 : 1;
   const range = parseLocalDayRange(dateInput.value, rangeDays);
   if (!range) {
+    if (timelineAbort) {
+      timelineAbort.abort();
+      timelineAbort = null;
+    }
     showError('Select a valid date to load timeline data.');
     return;
   }
@@ -1000,14 +977,19 @@ async function loadTimeline(): Promise<void> {
 
   try {
     const res = await fetch(url, { signal: controller.signal });
+    if (timelineAbort !== controller) return;
     if (!res.ok) {
       showError(`The dashboard failed to load timeline data (HTTP ${res.status}).`);
       return;
     }
     const data = (await res.json()) as TimelineSummary;
+    if (timelineAbort !== controller) return;
     syncErrorBanner();
     renderSummary(data);
   } catch (err: unknown) {
+    if (timelineAbort !== controller || controller.signal.aborted) {
+      return;
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       return;
     }
@@ -1017,18 +999,21 @@ async function loadTimeline(): Promise<void> {
 
 function renderAxisLabels(axis: HTMLElement, buckets: readonly TimelineBucket[], multiDay: boolean): void {
   axis.innerHTML = '';
-  if (buckets.length === 0) {
+  const lastBucket = buckets[buckets.length - 1];
+  if (!lastBucket) {
     return;
   }
   const ticks = Math.min(multiDay ? 7 : 8, buckets.length);
   for (let i = 0; i <= ticks; i++) {
     const span = document.createElement('span');
     if (i === ticks) {
-      const endMs = buckets[buckets.length - 1].end_ms;
+      const endMs = lastBucket.end_ms;
       span.textContent = multiDay ? fmtShortDate(endMs - 1) : fmtClock(endMs);
     } else {
       const idx = Math.floor((i * buckets.length) / ticks);
-      span.textContent = multiDay ? fmtShortDate(buckets[idx].start_ms) : fmtClock(buckets[idx].start_ms);
+      const bucket = buckets[idx];
+      if (!bucket) continue;
+      span.textContent = multiDay ? fmtShortDate(bucket.start_ms) : fmtClock(bucket.start_ms);
     }
     axis.appendChild(span);
   }
@@ -1060,10 +1045,15 @@ function renderSummary(data: TimelineSummary): void {
   requireElement<HTMLElement>('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
   requireElement<HTMLElement>('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
   const expectedCheckins = (data.total_server_checkins || 0) + (data.total_missed_checkins || 0);
+  const tamperCount = data.total_tamper_events ?? 0;
+  const tamperPill = tamperCount > 0
+    ? ` <span class="pill warn">${tamperCount} ${tamperCount === 1 ? 'tamper alert' : 'tamper alerts'}</span>`
+    : '';
   requireElement<HTMLElement>('metricHealth').innerHTML =
     `<div class="health-metric-row">` +
     `<span>${data.total_heartbeats || 0} <span class="health-heart" aria-label="heartbeats">♥</span></span>` +
     `<span>${data.total_server_checkins || 0} <span class="health-check" aria-label="check-ins">✓</span></span>` +
+    tamperPill +
     `</div>` +
     `<div class="metric-sub">Expected: ${expectedCheckins}</div>`;
 
@@ -1075,14 +1065,18 @@ function renderSummary(data: TimelineSummary): void {
 
   const buckets = data.buckets ?? [];
   const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
-  const multiDay = buckets.length > 0 && (buckets[buckets.length - 1].end_ms - buckets[0].start_ms) > 26 * 60 * 60 * 1000;
+  const firstBucket = buckets[0];
+  const lastBucket = buckets[buckets.length - 1];
+  const multiDay = Boolean(
+    firstBucket && lastBucket && (lastBucket.end_ms - firstBucket.start_ms) > 26 * 60 * 60 * 1000
+  );
 
   buckets.forEach((b) => {
     const col = document.createElement('div');
     col.className = 'bar-col';
     col.setAttribute('tabindex', '0');
     col.setAttribute('role', 'button');
-    col.setAttribute('aria-label', `${fmtClock(b.start_ms)} to ${fmtClock(b.end_ms)}`);
+    col.setAttribute('aria-label', `${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
 
     const bucketWidthMs = Math.max(1, (b.end_ms - b.start_ms) || defaultBucketWidthMs);
     const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
@@ -1140,12 +1134,14 @@ function renderSummary(data: TimelineSummary): void {
     }
     const statusStrip = document.createElement('div');
     const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
-    const isFutureAtRender = b.start_ms > Date.now();
-    statusStrip.className = `status-bar status-${isFutureAtRender && st === 'missing' ? 'future' : st}`;
+    const isEmptyFutureAtRender = isEmptyFutureBucket(b);
+    statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? 'future' : st}`;
     col.appendChild(statusStrip);
 
     const showDetail = (): void => {
-      if (b.start_ms > Date.now()) {
+      const nowMs = Date.now();
+      const isFuture = b.start_ms > nowMs;
+      if (isFuture && isEmptyFutureBucket(b, nowMs)) {
         detail.innerHTML =
           `<div class="detail-header">` +
           `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
@@ -1175,6 +1171,7 @@ function renderSummary(data: TimelineSummary): void {
         `<div class="detail-header">` +
         `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
         `<span class="pill ${statusPillCls}">${statusText}</span>` +
+        (isFuture ? '<span class="pill warn">Future timestamp / clock skew</span>' : '') +
         (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
         `<span class="detail-counts">` +
         `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
@@ -1292,6 +1289,7 @@ function renderTable<T>(
 }
 
 async function refreshDashboard(): Promise<void> {
+  syncDayNavButtons();
   await loadDirectory();
   await loadTimeline();
 }
@@ -1301,7 +1299,7 @@ function scheduleAutoRefresh(rawMinutes: number): void {
   if (rawMinutes === 0) {
     minutes = 0;
   } else if (Number.isFinite(rawMinutes) && rawMinutes >= MIN_AUTO_REFRESH_MIN) {
-    minutes = Math.floor(rawMinutes);
+    minutes = Math.min(MAX_AUTO_REFRESH_MIN, Math.floor(rawMinutes));
   } else {
     minutes = DEFAULT_AUTO_REFRESH_MIN;
   }
@@ -1368,14 +1366,15 @@ if (pairWifiOnlyInput) {
 }
 
 if (autoRefreshSelect) {
-  let initialMin = DEFAULT_AUTO_REFRESH_MIN;
-  const savedMinRaw = readPref(PREF_AUTO_REFRESH_MIN);
-  if (savedMinRaw !== '') {
-    const savedMin = parseInt(savedMinRaw, 10);
-    if (savedMin === 0 || (Number.isFinite(savedMin) && savedMin >= MIN_AUTO_REFRESH_MIN)) {
-      initialMin = savedMin;
-    }
-  }
+  const allowedRefreshValues = Array.from(autoRefreshSelect.options)
+    .map((o) => parseInt(o.value, 10))
+    .filter((v) => Number.isFinite(v));
+  const initialMin = validateAutoRefreshMinutes(
+    readPref(PREF_AUTO_REFRESH_MIN),
+    allowedRefreshValues,
+    DEFAULT_AUTO_REFRESH_MIN,
+    MAX_AUTO_REFRESH_MIN
+  );
   scheduleAutoRefresh(initialMin);
   autoRefreshSelect.addEventListener('change', () => {
     scheduleAutoRefresh(parseInt(autoRefreshSelect.value, 10));

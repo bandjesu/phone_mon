@@ -226,7 +226,7 @@ class AppConfig(context: Context) {
                 editor.remove(KEY_USAGE_CARRY_OVER_STATE)
             }
             commitOrThrow(editor)
-            mirrorToDiskLocked()
+            mirrorToDiskLocked(requireMirrorSync = true)
         }
     }
 
@@ -248,12 +248,17 @@ class AppConfig(context: Context) {
             val list = loadPendingIntegrityAlertsLocked().toMutableList()
             if (!list.contains(trimmed)) {
                 list.add(trimmed)
-                while (list.size > MAX_PENDING_ALERTS) {
-                    list.removeAt(0)
+                if (list.size > MAX_PENDING_ALERTS) {
+                    list.remove(OVERFLOW_ALERT)
+                    while (list.size >= MAX_PENDING_ALERTS) {
+                        list.removeAt(0)
+                    }
+                    list.add(0, OVERFLOW_ALERT)
                 }
                 val arr = JSONArray()
                 for (item in list) arr.put(item)
                 commitOrThrow(prefs.edit().putString(KEY_PENDING_INTEGRITY_ALERTS, arr.toString()))
+                mirrorToDiskLocked()
             }
         }
     }
@@ -271,6 +276,7 @@ class AppConfig(context: Context) {
             val arr = JSONArray()
             for (item in remaining) arr.put(item)
             commitOrThrow(prefs.edit().putString(KEY_PENDING_INTEGRITY_ALERTS, arr.toString()))
+            mirrorToDiskLocked()
         }
     }
 
@@ -317,6 +323,7 @@ class AppConfig(context: Context) {
                     .putLong(KEY_CLOCK_ELAPSED_MS, baseline.elapsedMs)
                     .putInt(KEY_CLOCK_BOOT_COUNT, baseline.bootCount)
             )
+            mirrorToDiskLocked()
         }
     }
 
@@ -344,13 +351,23 @@ class AppConfig(context: Context) {
             val prefSeq = prefs.getLong(KEY_LAST_SEQ, 0L)
             val prefDbSeq = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L)
             val prefUnlockKey = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "").orEmpty()
+            val prefNonces = loadUsedUnlockNoncesLocked()
+            val missingNonces = prefNonces != null &&
+                disk.usedUnlockNonces.keys.any { !prefNonces.containsKey(it) }
+            val prefAlerts = loadPendingIntegrityAlertsLocked()
+            val missingAlerts = disk.pendingIntegrityAlerts.any { !prefAlerts.contains(it) }
+            val missingClockBaseline = prefs.getLong(KEY_CLOCK_WALL_MS, 0L) <= 0L &&
+                disk.clockBaselineWallMs > 0L
 
             val needsRestore =
                 (prefUrl.isBlank() && disk.ingestBaseUrl.isNotBlank()) ||
                 (!prefPaired && disk.isPaired) ||
                 (prefSeq < disk.lastSeq) ||
                 (prefDbSeq < disk.dbIntegritySeq) ||
-                (prefUnlockKey.isBlank() && disk.unlockPublicKeySpkiB64.isNotBlank())
+                (prefUnlockKey.isBlank() && disk.unlockPublicKeySpkiB64.isNotBlank()) ||
+                missingNonces ||
+                missingAlerts ||
+                missingClockBaseline
 
             if (!needsRestore) return
 
@@ -386,14 +403,37 @@ class AppConfig(context: Context) {
                 editor.putLong(KEY_DB_INTEGRITY_SEQ, disk.dbIntegritySeq)
                 editor.putString(KEY_DB_INTEGRITY_DIGEST, disk.dbIntegrityDigest)
             }
-            if (disk.usedUnlockNonces.isNotEmpty()) {
-                val merged = (loadUsedUnlockNoncesLocked() ?: emptyMap()).toMutableMap()
+            if (missingNonces) {
+                val merged = prefNonces.toMutableMap()
                 for ((k, v) in disk.usedUnlockNonces) {
                     merged[k] = v
                 }
                 val obj = JSONObject()
                 for ((k, v) in merged) obj.put(k, v)
                 editor.putString(KEY_USED_UNLOCK_NONCES, obj.toString())
+            }
+            if (missingAlerts) {
+                val mergedAlerts = prefAlerts.toMutableList()
+                for (alert in disk.pendingIntegrityAlerts) {
+                    if (!mergedAlerts.contains(alert)) {
+                        mergedAlerts.add(alert)
+                    }
+                }
+                if (mergedAlerts.size > MAX_PENDING_ALERTS) {
+                    mergedAlerts.remove(OVERFLOW_ALERT)
+                    while (mergedAlerts.size >= MAX_PENDING_ALERTS) {
+                        mergedAlerts.removeAt(0)
+                    }
+                    mergedAlerts.add(0, OVERFLOW_ALERT)
+                }
+                val arr = JSONArray()
+                for (item in mergedAlerts) arr.put(item)
+                editor.putString(KEY_PENDING_INTEGRITY_ALERTS, arr.toString())
+            }
+            if (missingClockBaseline) {
+                editor.putLong(KEY_CLOCK_WALL_MS, disk.clockBaselineWallMs)
+                editor.putLong(KEY_CLOCK_ELAPSED_MS, disk.clockBaselineElapsedMs)
+                editor.putInt(KEY_CLOCK_BOOT_COUNT, disk.clockBaselineBootCount)
             }
             if (!editor.commit()) {
                 Log.w(TAG, "Cannot commit restored configuration to SharedPreferences.")
@@ -421,7 +461,11 @@ class AppConfig(context: Context) {
             unlockPublicKeySpkiB64 = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "") ?: "",
             dbIntegritySeq = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L),
             dbIntegrityDigest = prefs.getString(KEY_DB_INTEGRITY_DIGEST, "") ?: "",
-            usedUnlockNonces = nonces
+            usedUnlockNonces = nonces,
+            pendingIntegrityAlerts = loadPendingIntegrityAlertsLocked(),
+            clockBaselineWallMs = prefs.getLong(KEY_CLOCK_WALL_MS, 0L).coerceAtLeast(0L),
+            clockBaselineElapsedMs = prefs.getLong(KEY_CLOCK_ELAPSED_MS, 0L).coerceAtLeast(0L),
+            clockBaselineBootCount = prefs.getInt(KEY_CLOCK_BOOT_COUNT, -1)
         )
         try {
             persistentStore.save(snap)
@@ -449,9 +493,9 @@ class AppConfig(context: Context) {
             }
             out
         } catch (e: Exception) {
-            // Return an empty list when stored alert JSON is corrupt so sync can continue.
+            // Emit a diagnostic alert when stored alert JSON is corrupt.
             Log.w(TAG, "Cannot parse pending integrity alerts JSON.", e)
-            emptyList()
+            listOf(CORRUPT_ALERTS_SENTINEL)
         }
     }
 
@@ -511,5 +555,9 @@ class AppConfig(context: Context) {
         private const val KEY_CLOCK_BOOT_COUNT = "clock_baseline_boot_count"
         private const val MAX_PENDING_ALERTS = 16
         private const val UNLOCK_NONCE_RETENTION_MS = 15L * 60L * 1000L
+        private const val CORRUPT_ALERTS_SENTINEL =
+            "PhoneMon detected corrupt pending integrity alert storage."
+        private const val OVERFLOW_ALERT =
+            "PhoneMon dropped older integrity alerts after queue overflow."
     }
 }

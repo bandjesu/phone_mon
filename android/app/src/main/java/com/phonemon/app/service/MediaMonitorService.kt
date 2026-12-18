@@ -25,6 +25,7 @@ import com.phonemon.app.core.HotspotSessionRecord
 import com.phonemon.app.core.HotspotTracker
 import com.phonemon.app.core.MediaSessionRecord
 import com.phonemon.app.core.MediaSessionTracker
+import com.phonemon.app.sync.SyncRunner
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -50,6 +51,21 @@ class MediaMonitorService : NotificationListenerService() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
+            if (action == Intent.ACTION_TIME_CHANGED) {
+                val appCtx = applicationContext
+                try {
+                    dbExecutor.execute {
+                        try {
+                            SyncRunner.checkWallClockJump(appCtx)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Cannot check wall-clock jump.", e)
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // The executor already stopped during service shutdown.
+                }
+                return
+            }
             if (action == HotspotDetector.ACTION_WIFI_AP_STATE_CHANGED) {
                 val state = intent.getIntExtra(HotspotDetector.EXTRA_WIFI_AP_STATE, -1)
                 val enabled = state == HotspotDetector.WIFI_AP_STATE_ENABLED
@@ -94,6 +110,7 @@ class MediaMonitorService : NotificationListenerService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_TIME_CHANGED)
             addAction(HotspotDetector.ACTION_WIFI_AP_STATE_CHANGED)
         }
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)

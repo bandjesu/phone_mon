@@ -294,3 +294,45 @@ func TestFinishShutdownErrorClosesServer(t *testing.T) {
 		t.Fatalf("server did not close after finishShutdownError")
 	}
 }
+
+func TestParseConfigValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "empty listen", args: []string{"-listen", "   "}},
+		{name: "invalid listen no port", args: []string{"-listen", "127.0.0.1"}},
+		{name: "empty db", args: []string{"-db", ""}},
+		{name: "empty cert-header when required", args: []string{"-require-cert-header=true", "-cert-header", "  "}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			_, err := parseConfig(tc.args, mapGetenv(nil), &errOut)
+			if err == nil {
+				t.Fatalf("expected usageError, got nil")
+			}
+			var uErr usageError
+			if !errors.As(err, &uErr) {
+				t.Fatalf("expected usageError, got %T (%v)", err, err)
+			}
+			if uErr.Error() == "" {
+				t.Fatalf("expected non-empty usageError.Error()")
+			}
+			if uErr.Unwrap() == nil {
+				t.Fatalf("expected non-nil usageError.Unwrap()")
+			}
+		})
+	}
+
+	// Empty cert-header is allowed when require-cert-header is false.
+	var errOut bytes.Buffer
+	cfg, err := parseConfig([]string{"-require-cert-header=false", "-cert-header", ""}, mapGetenv(nil), &errOut)
+	if err != nil {
+		t.Fatalf("expected valid config when cert-header is optional, got %v", err)
+	}
+	if cfg.certHeader != "" || cfg.requireCertHeader {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}

@@ -105,7 +105,8 @@ object DatabaseIntegrity {
         sealedDigestHex: String,
         actualDigestHex: String,
         signatureDer: ByteArray,
-        publicKey: PublicKey?
+        publicKey: PublicKey?,
+        expectedKeyFingerprint: String = ""
     ): IntegrityResult {
         if (sealedSeq <= 0L) {
             return IntegrityResult.Tampered("The database seal sequence is invalid.")
@@ -118,6 +119,11 @@ object DatabaseIntegrity {
         }
         if (publicKey == null) {
             return IntegrityResult.Tampered("Android Keystore does not contain the database signing key.")
+        }
+        if (expectedKeyFingerprint.isNotEmpty() &&
+            !RequestSigner.keyFingerprint(publicKey.encoded).equals(expectedKeyFingerprint, ignoreCase = true)
+        ) {
+            return IntegrityResult.Tampered("The database signing key fingerprint does not match the seal.")
         }
         val payload = canonicalSealPayload(sealedSeq, actualDigestHex)
         val ok = try {

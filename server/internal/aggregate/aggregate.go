@@ -545,7 +545,24 @@ func AttachHealth(
 		}
 	}
 
+	devIndex := make(map[string]int)
+	for _, hb := range sortedHBs {
+		if hb.DeviceID != "" {
+			if _, ok := devIndex[hb.DeviceID]; !ok {
+				devIndex[hb.DeviceID] = len(devIndex)
+			}
+		}
+	}
+	multiDevice := len(devIndex) > 1
+
 	covered := make([]bool, len(summary.Buckets))
+	var devCovered [][]bool
+	if multiDevice {
+		devCovered = make([][]bool, len(devIndex))
+		for d := range devCovered {
+			devCovered[d] = make([]bool, len(summary.Buckets))
+		}
+	}
 	disabledSets := make([]map[string]struct{}, len(summary.Buckets))
 
 	for _, hb := range sortedHBs {
@@ -568,8 +585,15 @@ func AttachHealth(
 		if lastIdx >= len(summary.Buckets) {
 			lastIdx = len(summary.Buckets) - 1
 		}
+		dIdx, hasDev := devIndex[hb.DeviceID]
 		for i := firstIdx; i <= lastIdx; i++ {
-			covered[i] = true
+			if multiDevice {
+				if hasDev {
+					devCovered[dIdx][i] = true
+				}
+			} else {
+				covered[i] = true
+			}
 			if len(disabled) > 0 {
 				if disabledSets[i] == nil {
 					disabledSets[i] = make(map[string]struct{}, len(disabled))
@@ -578,6 +602,19 @@ func AttachHealth(
 					disabledSets[i][perm] = struct{}{}
 				}
 			}
+		}
+	}
+
+	if multiDevice {
+		for i := range summary.Buckets {
+			allCovered := true
+			for d := range devCovered {
+				if !devCovered[d][i] {
+					allCovered = false
+					break
+				}
+			}
+			covered[i] = allCovered
 		}
 	}
 
@@ -640,48 +677,94 @@ func AttachMissedCheckins(
 		bucketMs = 5 * msPerMinute
 	}
 
-	expectedIntervalMin := 15
-	for _, hb := range heartbeats {
-		if hb.ReportIntervalMinutes >= 15 {
-			expectedIntervalMin = hb.ReportIntervalMinutes
-		}
-	}
-	expectedIntervalMs := int64(expectedIntervalMin) * msPerMinute
-
-	sorted := make([]model.ServerCheckin, len(checkins))
-	copy(sorted, checkins)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].ReceivedAtMs < sorted[j].ReceivedAtMs
-	})
-
 	horizonMs := summary.WindowEndMs
 	if nowMs > 0 && nowMs < horizonMs {
 		horizonMs = nowMs
 	}
-
-	markMissedRange := func(startCheckinMs, endBoundMs int64) {
-		if endBoundMs-startCheckinMs <= expectedIntervalMs+checkinLeewayMs {
-			return
-		}
-		for expectedMs := startCheckinMs + expectedIntervalMs; expectedMs+checkinLeewayMs < endBoundMs; expectedMs += expectedIntervalMs {
-			if expectedMs < summary.WindowStartMs || expectedMs >= summary.WindowEndMs {
-				continue
-			}
-			idx := int((expectedMs - summary.WindowStartMs) / bucketMs)
-			if idx >= 0 && idx < len(summary.Buckets) {
-				summary.Buckets[idx].MissedCheckin = true
-				summary.TotalMissedCheckins++
-			}
-		}
+	if horizonMs <= summary.WindowStartMs {
+		return
 	}
 
-	for i := 0; i < len(sorted)-1; i++ {
-		markMissedRange(sorted[i].ReceivedAtMs, sorted[i+1].ReceivedAtMs)
+	checkinsByDev := make(map[string][]model.ServerCheckin)
+	for _, ck := range checkins {
+		checkinsByDev[ck.DeviceID] = append(checkinsByDev[ck.DeviceID], ck)
 	}
-	lastMs := sorted[len(sorted)-1].ReceivedAtMs
-	if lastMs < horizonMs {
-		markMissedRange(lastMs, horizonMs)
+	hbsByDev := make(map[string][]model.Heartbeat)
+	for _, hb := range heartbeats {
+		hbsByDev[hb.DeviceID] = append(hbsByDev[hb.DeviceID], hb)
 	}
+	for devID := range hbsByDev {
+		devHBs := hbsByDev[devID]
+		sort.Slice(devHBs, func(i, j int) bool {
+			return devHBs[i].TimestampMs < devHBs[j].TimestampMs
+		})
+		hbsByDev[devID] = devHBs
+	}
+
+	devIDs := make([]string, 0, len(checkinsByDev))
+	for devID := range checkinsByDev {
+		devIDs = append(devIDs, devID)
+	}
+	sort.Strings(devIDs)
+
+	for _, devID := range devIDs {
+		sorted := checkinsByDev[devID]
+		sort.Slice(sorted, func(i, j int) bool {
+			return sorted[i].ReceivedAtMs < sorted[j].ReceivedAtMs
+		})
+
+		devHBs := hbsByDev[devID]
+		if len(devHBs) == 0 && devID != "" {
+			devHBs = hbsByDev[""]
+		}
+
+		markMissedRange := func(startCheckinMs, endBoundMs int64) {
+			if endBoundMs <= startCheckinMs || endBoundMs <= summary.WindowStartMs {
+				return
+			}
+			expectedIntervalMs := resolveExpectedIntervalMs(devHBs, startCheckinMs)
+			if endBoundMs-startCheckinMs <= expectedIntervalMs+checkinLeewayMs {
+				return
+			}
+			firstExpected := startCheckinMs + expectedIntervalMs
+			if firstExpected < summary.WindowStartMs {
+				diff := summary.WindowStartMs - firstExpected
+				steps := diff / expectedIntervalMs
+				firstExpected += steps * expectedIntervalMs
+				if firstExpected < summary.WindowStartMs {
+					firstExpected += expectedIntervalMs
+				}
+			}
+			for expectedMs := firstExpected; expectedMs < horizonMs && expectedMs+checkinLeewayMs < endBoundMs; expectedMs += expectedIntervalMs {
+				idx := int((expectedMs - summary.WindowStartMs) / bucketMs)
+				if idx >= 0 && idx < len(summary.Buckets) {
+					summary.Buckets[idx].MissedCheckin = true
+					summary.TotalMissedCheckins++
+				}
+			}
+		}
+
+		for i := 0; i < len(sorted)-1; i++ {
+			markMissedRange(sorted[i].ReceivedAtMs, sorted[i+1].ReceivedAtMs)
+		}
+		lastMs := sorted[len(sorted)-1].ReceivedAtMs
+		if lastMs < horizonMs {
+			markMissedRange(lastMs, horizonMs)
+		}
+	}
+}
+
+func resolveExpectedIntervalMs(sortedHBs []model.Heartbeat, atMs int64) int64 {
+	expectedMin := 15
+	for _, hb := range sortedHBs {
+		if hb.TimestampMs > atMs {
+			break
+		}
+		if hb.ReportIntervalMinutes >= 15 {
+			expectedMin = hb.ReportIntervalMinutes
+		}
+	}
+	return int64(expectedMin) * msPerMinute
 }
 
 // AttachTamperEvents places audit and integrity events into matching timeline buckets.

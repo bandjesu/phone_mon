@@ -104,7 +104,7 @@ class SyncProtocolTest {
             assertEquals("Expected TRANSIENT_FAILURE for HTTP $code", SyncOutcomeKind.TRANSIENT_FAILURE, SyncProtocol.classifyHttpStatus(code))
         }
 
-        for (code in listOf(301, 302, 400, 401, 403, 404, 413, 422)) {
+        for (code in listOf(301, 302, 400, 401, 403, 404, 409, 413, 422)) {
             assertEquals("Expected PERMANENT_FAILURE for HTTP $code", SyncOutcomeKind.PERMANENT_FAILURE, SyncProtocol.classifyHttpStatus(code))
         }
     }
@@ -126,6 +126,10 @@ class SyncProtocolTest {
         val badReq = SyncProtocol.evaluateReportResponse(400, """{"error":"invalid payload"}""")
         assertEquals(SyncOutcomeKind.PERMANENT_FAILURE, badReq.kind)
 
+        val conflict = SyncProtocol.evaluateReportResponse(409, """{"error":"backdated telemetry"}""")
+        assertEquals(SyncOutcomeKind.PERMANENT_FAILURE, conflict.kind)
+        assertTrue(conflict.message.contains("409"))
+
         val unavailable = SyncProtocol.evaluateReportResponse(503, "service unavailable")
         assertEquals(SyncOutcomeKind.TRANSIENT_FAILURE, unavailable.kind)
     }
@@ -133,6 +137,8 @@ class SyncProtocolTest {
     @Test
     fun readsBoundedUtf8Responses() {
         assertEquals("", SyncProtocol.readBoundedUtf8(null))
+        assertEquals("", SyncProtocol.readBoundedUtf8(ByteArrayInputStream("hello".toByteArray()), maxBytes = 0))
+        assertEquals("", SyncProtocol.readBoundedUtf8(ByteArrayInputStream("hello".toByteArray()), maxBytes = -1))
 
         val small = "hello world"
         assertEquals(small, SyncProtocol.readBoundedUtf8(ByteArrayInputStream(small.toByteArray())))

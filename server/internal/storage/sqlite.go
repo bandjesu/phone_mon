@@ -72,10 +72,13 @@ type Store interface {
 		nowMs int64,
 	) error
 	GetDeviceKey(ctx context.Context, deviceID string) (*model.DeviceKeyRecord, error)
+	GetDeviceCertCN(ctx context.Context, deviceID string) (string, error)
+	ResolveDeviceByCertCN(ctx context.Context, clientCertCN string) (string, error)
 	GetDeviceLastReportedPoint(ctx context.Context, deviceID string) (int64, error)
 	RevokeDevicePairing(ctx context.Context, deviceID string) error
 	RecordTamperEvent(ctx context.Context, deviceID, eventType, details string, nowMs int64) error
 	ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error)
+	ListTamperEventsFiltered(ctx context.Context, deviceID, eventType string, limit int) ([]model.TamperEvent, error)
 	QueryTamperEvents(ctx context.Context, deviceID string, startMs, endMs int64) ([]model.TamperEvent, error)
 	QueryProfileTamperEvents(ctx context.Context, profileID string, startMs, endMs int64) ([]model.TamperEvent, error)
 	RenameDevice(ctx context.Context, deviceID, deviceLabel string) error
@@ -331,6 +334,8 @@ func initSchema(db *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_tamper_events_time
 			ON tamper_events(timestamp_ms DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tamper_events_device_time
+			ON tamper_events(device_id, timestamp_ms);`,
 		`CREATE TABLE IF NOT EXISTS server_keys (
 			key_id TEXT PRIMARY KEY,
 			private_key_pkcs8 BLOB NOT NULL,
@@ -574,7 +579,7 @@ func (s *SQLiteStore) saveBatchInternal(
 		if err != nil {
 			return false, fmt.Errorf("query device sequence: %w", err)
 		}
-		if seq == 0 || int64(seq) <= lastSeq {
+		if seq == 0 || seq > math.MaxInt64 || int64(seq) <= lastSeq {
 			return false, ErrSequenceReplay
 		}
 		if _, err := tx.ExecContext(
@@ -677,10 +682,65 @@ func (s *SQLiteStore) saveBatchInternal(
 		return false, err
 	}
 
+	for _, alert := range batch.IntegrityAlerts {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+			 VALUES (?, ?, ?, ?)`,
+			batch.DeviceID, receivedAtMs, "db_integrity_tampered", strings.TrimSpace(alert),
+		); err != nil {
+			return false, fmt.Errorf("insert integrity alert: %w", err)
+		}
+	}
+
+	if lastReportedPointMs > 0 && batchHasBackdatedStart(batch, lastReportedPointMs) {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+			 VALUES (?, ?, ?, ?)`,
+			batch.DeviceID,
+			receivedAtMs,
+			"report_backdated_start",
+			"report contains session starting more than 2 hours before last reported point",
+		); err != nil {
+			return false, fmt.Errorf("insert backdated start alert: %w", err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit tx: %w", err)
 	}
 	return true, nil
+}
+
+const backdatedStartToleranceMs = 2 * 60 * 60 * 1000
+
+func batchHasBackdatedStart(batch model.ReportBatch, cutoffMs int64) bool {
+	if cutoffMs <= backdatedStartToleranceMs {
+		return false
+	}
+	minStartMs := cutoffMs - backdatedStartToleranceMs
+	for _, s := range batch.AppSessions {
+		if s.EndMs >= cutoffMs && s.StartMs < minStartMs {
+			return true
+		}
+	}
+	for _, s := range batch.PipSessions {
+		if s.EndMs >= cutoffMs && s.StartMs < minStartMs {
+			return true
+		}
+	}
+	for _, s := range batch.MediaSessions {
+		if s.EndMs >= cutoffMs && s.StartMs < minStartMs {
+			return true
+		}
+	}
+	for _, s := range batch.HotspotSessions {
+		if s.EndMs >= cutoffMs && s.StartMs < minStartMs {
+			return true
+		}
+	}
+	return false
 }
 
 func batchHasDataBefore(batch model.ReportBatch, cutoffMs int64) bool {
@@ -1538,7 +1598,7 @@ func (s *SQLiteStore) RecordSignedServerCheckin(
 	if err != nil {
 		return fmt.Errorf("query device sequence: %w", err)
 	}
-	if seq == 0 || int64(seq) <= lastSeq {
+	if seq == 0 || seq > math.MaxInt64 || int64(seq) <= lastSeq {
 		return ErrSequenceReplay
 	}
 	if _, err := tx.ExecContext(
@@ -1661,7 +1721,7 @@ func (s *SQLiteStore) queryHeartbeatsLocked(
 ) (hbs []model.Heartbeat, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT timestamp_ms, usage_access_granted, notification_access_granted,
+		`SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
 		        accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
 		        device_model, report_interval_minutes, source
 		 FROM heartbeats
@@ -1687,7 +1747,7 @@ func (s *SQLiteStore) queryProfileHeartbeatsLocked(
 ) (hbs []model.Heartbeat, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT h.timestamp_ms, h.usage_access_granted, h.notification_access_granted,
+		`SELECT h.device_id, h.timestamp_ms, h.usage_access_granted, h.notification_access_granted,
 		        h.accessibility_enabled, h.battery_opt_ignored, h.app_version, h.android_sdk,
 		        h.device_model, h.report_interval_minutes, h.source
 		 FROM heartbeats h
@@ -1713,7 +1773,7 @@ func scanHeartbeats(rows *sql.Rows) ([]model.Heartbeat, error) {
 		var hb model.Heartbeat
 		var usage, notif, access, batt int
 		if err := rows.Scan(
-			&hb.TimestampMs, &usage, &notif, &access, &batt,
+			&hb.DeviceID, &hb.TimestampMs, &usage, &notif, &access, &batt,
 			&hb.AppVersion, &hb.AndroidSDK, &hb.DeviceModel,
 			&hb.ReportIntervalMinutes, &hb.Source,
 		); err != nil {
@@ -1736,6 +1796,21 @@ func (s *SQLiteStore) queryCheckinsLocked(
 	deviceID string,
 	startMs, endMs int64,
 ) (checkins []model.ServerCheckin, retErr error) {
+	var prior model.ServerCheckin
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT device_id, received_at_ms, endpoint, client_cert_cn
+		 FROM server_checkins
+		 WHERE device_id = ? AND received_at_ms < ?
+		 ORDER BY received_at_ms DESC
+		 LIMIT 1`,
+		deviceID, startMs,
+	).Scan(&prior.DeviceID, &prior.ReceivedAtMs, &prior.Endpoint, &prior.ClientCertCN)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query prior server checkin: %w", err)
+	}
+	hasPrior := err == nil
+
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT device_id, received_at_ms, endpoint, client_cert_cn
@@ -1752,7 +1827,17 @@ func (s *SQLiteStore) queryCheckinsLocked(
 			retErr = fmt.Errorf("close server checkin rows: %w", closeErr)
 		}
 	}()
-	return scanCheckins(rows)
+	inWindow, err := scanCheckins(rows)
+	if err != nil {
+		return nil, err
+	}
+	if !hasPrior {
+		return inWindow, nil
+	}
+	out := make([]model.ServerCheckin, 0, len(inWindow)+1)
+	out = append(out, prior)
+	out = append(out, inWindow...)
+	return out, nil
 }
 
 func (s *SQLiteStore) queryProfileCheckinsLocked(
@@ -1760,6 +1845,33 @@ func (s *SQLiteStore) queryProfileCheckinsLocked(
 	profileID string,
 	startMs, endMs int64,
 ) (checkins []model.ServerCheckin, retErr error) {
+	priorRows, err := s.db.QueryContext(
+		ctx,
+		`WITH prior AS (
+			SELECT c.device_id, c.received_at_ms, c.endpoint, c.client_cert_cn,
+			       ROW_NUMBER() OVER (PARTITION BY c.device_id ORDER BY c.received_at_ms DESC) AS rn
+			FROM server_checkins c
+			INNER JOIN devices d ON d.device_id = c.device_id
+			WHERE d.profile_id = ? AND c.received_at_ms < ?
+		)
+		SELECT device_id, received_at_ms, endpoint, client_cert_cn
+		FROM prior
+		WHERE rn = 1
+		ORDER BY received_at_ms ASC`,
+		profileID, startMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query prior profile server checkins: %w", err)
+	}
+	priors, scanErr := scanCheckins(priorRows)
+	closePriorErr := priorRows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if closePriorErr != nil {
+		return nil, fmt.Errorf("close prior profile server checkin rows: %w", closePriorErr)
+	}
+
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT c.device_id, c.received_at_ms, c.endpoint, c.client_cert_cn
@@ -1777,7 +1889,17 @@ func (s *SQLiteStore) queryProfileCheckinsLocked(
 			retErr = fmt.Errorf("close profile server checkin rows: %w", closeErr)
 		}
 	}()
-	return scanCheckins(rows)
+	inWindow, err := scanCheckins(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(priors) == 0 {
+		return inWindow, nil
+	}
+	out := make([]model.ServerCheckin, 0, len(priors)+len(inWindow))
+	out = append(out, priors...)
+	out = append(out, inWindow...)
+	return out, nil
 }
 
 func scanCheckins(rows *sql.Rows) ([]model.ServerCheckin, error) {
@@ -1895,7 +2017,7 @@ func (s *SQLiteStore) CompletePairing(
 		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
-			device_label = excluded.device_label,
+			device_label = CASE WHEN devices.device_label = '' OR devices.device_label = devices.device_id THEN excluded.device_label ELSE devices.device_label END,
 			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
 			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms)`,
 		deviceID, label, clientCertCN, nowMs,
@@ -1918,6 +2040,46 @@ func (s *SQLiteStore) CompletePairing(
 		return fmt.Errorf("commit tx: %w", err)
 	}
 	return nil
+}
+
+// GetDeviceCertCN returns the recorded client certificate CN for deviceID, or ErrNotFound if unknown.
+func (s *SQLiteStore) GetDeviceCertCN(ctx context.Context, deviceID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var cn string
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&cn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("query device cert cn: %w", err)
+	}
+	return cn, nil
+}
+
+// ResolveDeviceByCertCN returns the most recently seen device_id bound to clientCertCN, or ErrNotFound.
+func (s *SQLiteStore) ResolveDeviceByCertCN(ctx context.Context, clientCertCN string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var deviceID string
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
+		clientCertCN,
+	).Scan(&deviceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve device by cert cn: %w", err)
+	}
+	return deviceID, nil
 }
 
 // GetDeviceLastReportedPoint returns the highest telemetry timestamp accepted for deviceID, or 0 if none exists.
@@ -2008,21 +2170,40 @@ func (s *SQLiteStore) RecordTamperEvent(
 }
 
 // ListTamperEvents returns recent tamper events sorted newest first.
-func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) (events []model.TamperEvent, retErr error) {
+func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error) {
+	return s.ListTamperEventsFiltered(ctx, "", "", limit)
+}
+
+// ListTamperEventsFiltered returns recent tamper events filtered by optional deviceID and eventType.
+func (s *SQLiteStore) ListTamperEventsFiltered(
+	ctx context.Context,
+	deviceID, eventType string,
+	limit int,
+) (events []model.TamperEvent, retErr error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT id, device_id, timestamp_ms, event_type, details
-		 FROM tamper_events
-		 ORDER BY timestamp_ms DESC, id DESC
-		 LIMIT ?`,
-		limit,
-	)
+	var where []string
+	var args []any
+	if deviceID != "" {
+		where = append(where, "device_id = ?")
+		args = append(args, deviceID)
+	}
+	if eventType != "" {
+		where = append(where, "event_type = ?")
+		args = append(args, eventType)
+	}
+	query := `SELECT id, device_id, timestamp_ms, event_type, details FROM tamper_events`
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	query += ` ORDER BY timestamp_ms DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query tamper events: %w", err)
 	}
@@ -2031,19 +2212,7 @@ func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) (events [
 			retErr = fmt.Errorf("close tamper event rows: %w", closeErr)
 		}
 	}()
-
-	events = []model.TamperEvent{}
-	for rows.Next() {
-		var ev model.TamperEvent
-		if err := rows.Scan(&ev.ID, &ev.DeviceID, &ev.TimestampMs, &ev.EventType, &ev.Details); err != nil {
-			return nil, fmt.Errorf("scan tamper event: %w", err)
-		}
-		events = append(events, ev)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate tamper events: %w", err)
-	}
-	return events, nil
+	return scanTamperEvents(rows)
 }
 
 func insertHotspotSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessions []model.HotspotSession) (retErr error) {
@@ -2275,6 +2444,7 @@ func (s *SQLiteStore) DeleteDevice(ctx context.Context, deviceID string) (retErr
 		"server_checkins",
 		"batches",
 		"device_keys",
+		"pairing_tokens",
 		"tamper_events",
 	}
 	for _, table := range tables {

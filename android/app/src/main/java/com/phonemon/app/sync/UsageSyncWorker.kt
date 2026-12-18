@@ -93,6 +93,7 @@ object SyncRunner {
     private val syncInProgress = AtomicBoolean(false)
     private val collectionLock = Any()
     private val networkLock = Any()
+    private val clockCheckLock = Any()
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
     private const val INITIAL_LOOKBACK_MS = 24L * 60L * 60L * 1000L
@@ -109,13 +110,24 @@ object SyncRunner {
         nowMs: Long = System.currentTimeMillis()
     ): HeartbeatRecord {
         val config = AppConfig(context)
+        val hb = buildHeartbeatRecord(context, config, source, nowMs)
+        (context.applicationContext as PhoneMonApp).database.insertHeartbeat(hb)
+        return hb
+    }
+
+    private fun buildHeartbeatRecord(
+        context: Context,
+        config: AppConfig,
+        source: String,
+        nowMs: Long
+    ): HeartbeatRecord {
         val appVersion = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
         } catch (_: PackageManager.NameNotFoundException) {
             // Use the default version when PackageManager cannot find this package.
             "1.0.0"
         }
-        val hb = HeartbeatRecord(
+        return HeartbeatRecord(
             timestampMs = nowMs,
             usageAccessGranted = PermissionHelper.isUsageAccessGranted(context),
             notificationAccessGranted = PermissionHelper.isNotificationAccessGranted(context),
@@ -127,8 +139,6 @@ object SyncRunner {
             reportIntervalMinutes = config.reportIntervalMinutes,
             source = source
         )
-        (context.applicationContext as PhoneMonApp).database.insertHeartbeat(hb)
-        return hb
     }
 
     fun canUploadNow(context: Context, wifiOnly: Boolean): Boolean {
@@ -166,31 +176,38 @@ object SyncRunner {
         return syncOnce(context, recordHeartbeat = false)
     }
 
+    fun checkWallClockJump(context: Context, wallNowMs: Long = System.currentTimeMillis()) {
+        checkWallClockJump(context, AppConfig(context), wallNowMs)
+    }
+
     private fun checkWallClockJump(context: Context, config: AppConfig, wallNowMs: Long) {
-        val elapsedNowMs = SystemClock.elapsedRealtime()
-        val bootCount = try {
-            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
-        } catch (_: Exception) {
-            // Return -1 when Android blocks BOOT_COUNT reads from unprivileged apps.
-            -1
-        }
-        val res = ClockJumpDetector.evaluate(
-            previous = config.loadClockBaseline(),
-            wallNowMs = wallNowMs,
-            elapsedNowMs = elapsedNowMs,
-            bootCount = bootCount
-        )
-        when (res) {
-            is ClockJumpDetector.CheckResult.Ok -> config.saveClockBaseline(res.nextBaseline)
-            is ClockJumpDetector.CheckResult.JumpDetected -> {
-                config.addPendingIntegrityAlert(res.reason)
-                config.saveClockBaseline(res.nextBaseline)
+        synchronized(clockCheckLock) {
+            val elapsedNowMs = SystemClock.elapsedRealtime()
+            val bootCount = try {
+                Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+            } catch (_: Exception) {
+                // Return -1 when Android blocks BOOT_COUNT reads from unprivileged apps.
+                -1
+            }
+            val res = ClockJumpDetector.evaluate(
+                previous = config.loadClockBaseline(),
+                wallNowMs = wallNowMs,
+                elapsedNowMs = elapsedNowMs,
+                bootCount = bootCount
+            )
+            when (res) {
+                is ClockJumpDetector.CheckResult.Ok -> config.saveClockBaseline(res.nextBaseline)
+                is ClockJumpDetector.CheckResult.JumpDetected -> {
+                    config.addPendingIntegrityAlert(res.reason)
+                    config.saveClockBaseline(res.nextBaseline)
+                }
             }
         }
     }
 
     private fun collectLocalSnapshot(context: Context, source: String, nowMs: Long) {
         synchronized(collectionLock) {
+            (context.applicationContext as PhoneMonApp).database.verifyIntegrity()
             checkWallClockJump(context, AppConfig(context), nowMs)
             collectUsageEvents(context, nowMs)
             PipAccessibilityService.checkpointActive()
@@ -201,8 +218,9 @@ object SyncRunner {
 
     fun collectUsageEvents(context: Context, nowMs: Long = System.currentTimeMillis()) {
         synchronized(collectionLock) {
-            if (!PermissionHelper.isUsageAccessGranted(context)) return
             val config = AppConfig(context)
+            checkWallClockJump(context, config, nowMs)
+            if (!PermissionHelper.isUsageAccessGranted(context)) return
             val previousQueryMs = config.lastUsageQueryMs
 
             // Reset the cursor and carry-over state when the system clock moves backward.
@@ -328,8 +346,12 @@ object SyncRunner {
                             lastReportedPointMs = lastReportedPointMs
                         )
                         aliasSwitched = true
-                        (context.applicationContext as? PhoneMonApp)?.database?.reseal()
-                        if (previousAlias != candidateAlias) {
+                        val database = (context.applicationContext as? PhoneMonApp)?.database
+                        if (lastReportedPointMs > 0L) {
+                            database?.markUnsyncedRowsBeforeAsSynced(lastReportedPointMs)
+                        }
+                        val resealed = database?.reseal() ?: false
+                        if (resealed && previousAlias != candidateAlias) {
                             deleteKeySafely(keyStore, previousAlias)
                         }
                         val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
@@ -380,6 +402,7 @@ object SyncRunner {
             val deviceId = config.deviceId
             val validDevice = ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid
             val phoneTimeMs = System.currentTimeMillis()
+            checkWallClockJump(context, config, phoneTimeMs)
             val pingUrl = if (validDevice) {
                 "$baseUrl/ping?device_id=$deviceId&phone_time_ms=$phoneTimeMs"
             } else {
@@ -387,7 +410,7 @@ object SyncRunner {
             }
             val reqBuilder = Request.Builder().url(pingUrl).get()
             if (validDevice && config.isPaired) {
-                attachSignedHeaders(reqBuilder, "GET", pingUrl, deviceId, ByteArray(0), config)
+                attachSignedHeaders(reqBuilder, "GET", pingUrl, deviceId, ByteArray(0), config, timestampMs = phoneTimeMs)
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
@@ -530,12 +553,82 @@ object SyncRunner {
                 }
 
                 var responseBody = ""
+                var httpCode = 0
                 val eval = client.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpCode = resp.code
                     responseBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
                     SyncProtocol.evaluateReportResponse(resp.code, responseBody)
                 }
 
                 if (eval.kind != SyncOutcomeKind.SUCCESS) {
+                    val hasBatchRows = pendingApps.isNotEmpty() ||
+                        pendingPips.isNotEmpty() ||
+                        pendingMedia.isNotEmpty() ||
+                        pendingHotspots.isNotEmpty() ||
+                        pendingHeartbeats.isNotEmpty()
+                    if ((httpCode == 409 || httpCode == 400 || httpCode == 422) && hasBatchRows) {
+                        // Quarantine rejected rows so one bad batch cannot deadlock future syncs.
+                        db.markSyncedAndPrune(
+                            appIds = pendingApps.map { it.id },
+                            pipIds = pendingPips.map { it.id },
+                            mediaIds = pendingMedia.map { it.id },
+                            heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
+                            hotspotIds = pendingHotspots.map { it.id },
+                            retainAfterMs = nowMs - SEVEN_DAYS_MS
+                        )
+                        val quarantineAlert =
+                            "Server rejected telemetry batch (HTTP $httpCode). PhoneMon quarantined rejected rows to resume sync."
+                        config.addPendingIntegrityAlert(quarantineAlert)
+                        val alertsToSend = config.getPendingIntegrityAlerts()
+                        val freshNowMs = System.currentTimeMillis()
+                        val freshHb = buildHeartbeatRecord(context, config, source = "sync", nowMs = freshNowMs)
+                        val fallbackBatch = ReportBatchPayload(
+                            batchId = UUID.randomUUID().toString(),
+                            deviceId = deviceId,
+                            deviceLabel = config.deviceLabel,
+                            sentAtMs = freshNowMs,
+                            appSessions = emptyList(),
+                            pipSessions = emptyList(),
+                            mediaSessions = emptyList(),
+                            heartbeat = freshHb,
+                            heartbeats = listOf(freshHb),
+                            hotspotSessions = emptyList(),
+                            integrityAlerts = alertsToSend
+                        )
+                        val fallbackBytes = fallbackBatch.toJsonString().toByteArray(Charsets.UTF_8)
+                        val fallbackReq = Request.Builder()
+                            .url(reportUrl)
+                            .post(fallbackBytes.toRequestBody(JSON_MEDIA))
+                        if (config.isPaired) {
+                            attachSignedHeaders(
+                                fallbackReq,
+                                "POST",
+                                reportUrl,
+                                deviceId,
+                                fallbackBytes,
+                                config,
+                                timestampMs = freshNowMs
+                            )
+                        }
+                        var fallbackBody = ""
+                        val fallbackEval = client.newCall(fallbackReq.build()).execute().use { resp ->
+                            fallbackBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                            SyncProtocol.evaluateReportResponse(resp.code, fallbackBody)
+                        }
+                        if (fallbackEval.kind == SyncOutcomeKind.SUCCESS) {
+                            maybeCacheUnlockPublicKey(config, fallbackBody)
+                            if (alertsToSend.isNotEmpty()) {
+                                config.clearPendingIntegrityAlerts(alertsToSend)
+                            }
+                            totalHeartbeats += 1
+                            if (pageLimitMs != null) {
+                                continue
+                            }
+                            break
+                        }
+                        config.lastSyncStatus = SyncProtocol.truncateStatus(fallbackEval.message)
+                        return Outcome(false, fallbackEval.message, fallbackEval.kind)
+                    }
                     config.lastSyncStatus = SyncProtocol.truncateStatus(eval.message)
                     return Outcome(false, eval.message, eval.kind)
                 }
@@ -602,17 +695,17 @@ object SyncRunner {
         fullUrl: String,
         deviceId: String,
         bodyBytes: ByteArray,
-        config: AppConfig
+        config: AppConfig,
+        timestampMs: Long = System.currentTimeMillis()
     ) {
         val path = fullUrl.toHttpUrlOrNull()?.encodedPath ?: "/"
-        val tsMs = System.currentTimeMillis()
         val seq = config.nextSequenceNumber()
         val bodyHash = RequestSigner.sha256Hex(bodyBytes)
-        val canonical = RequestSigner.canonicalRequestPayload(method, path, deviceId, tsMs, seq, bodyHash)
+        val canonical = RequestSigner.canonicalRequestPayload(method, path, deviceId, timestampMs, seq, bodyHash)
         val sig = DeviceKeyStore().sign(canonical, config.activeKeyAlias)
         builder
             .header(RequestSigner.HEADER_DEVICE_ID, deviceId)
-            .header(RequestSigner.HEADER_TIMESTAMP, tsMs.toString())
+            .header(RequestSigner.HEADER_TIMESTAMP, timestampMs.toString())
             .header(RequestSigner.HEADER_SEQ, seq.toString())
             .header(RequestSigner.HEADER_SIGNATURE, RequestSigner.encodeBase64(sig))
     }

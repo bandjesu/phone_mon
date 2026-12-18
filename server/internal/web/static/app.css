@@ -476,7 +476,7 @@ main {
   align-items: center;
   gap: 8px 12px;
   margin-bottom: 12px;
-  color: var(--color-fg);
+  color: var(--color-foreground);
 }
 
 .detail-time {
@@ -517,7 +517,7 @@ main {
 .detail-stat-val {
   font-size: 0.96rem;
   font-weight: 700;
-  color: var(--color-fg);
+  color: var(--color-foreground);
   margin-top: 2px;
   font-variant-numeric: tabular-nums;
 }
@@ -528,7 +528,7 @@ main {
 
 .detail-list-label {
   font-weight: 600;
-  color: var(--color-fg);
+  color: var(--color-foreground);
   margin-right: 6px;
 }
 

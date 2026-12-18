@@ -34,10 +34,19 @@ object ClockJumpDetector {
         if (previous == null || previous.wallMs <= 0L || previous.elapsedMs < 0L) {
             return CheckResult.Ok(next)
         }
-        // Reset baseline cleanly across device reboots where elapsedRealtime restarts.
+        // Reset baseline across device reboots where elapsedRealtime restarts, but still detect backward wall-clock jumps.
         val rebooted = (bootCount >= 0 && previous.bootCount >= 0 && bootCount != previous.bootCount) ||
             elapsedNowMs < previous.elapsedMs
         if (rebooted) {
+            if (wallNowMs < previous.wallMs - maxDriftMs) {
+                val driftMs = wallNowMs - previous.wallMs
+                val absSec = abs(driftMs) / 1000L
+                return CheckResult.JumpDetected(
+                    driftMs = driftMs,
+                    reason = "PhoneMon detected a wall-clock jump (backward by ${absSec}s).",
+                    nextBaseline = next
+                )
+            }
             return CheckResult.Ok(next)
         }
 
@@ -49,7 +58,7 @@ object ClockJumpDetector {
             val absSec = abs(driftMs) / 1000L
             return CheckResult.JumpDetected(
                 driftMs = driftMs,
-                reason = "Wall-clock jump detected: moved $direction by ${absSec}s.",
+                reason = "PhoneMon detected a wall-clock jump ($direction by ${absSec}s).",
                 nextBaseline = next
             )
         }

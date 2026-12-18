@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const staticDir = path.resolve(__dirname, '..', 'static');
+
+function loadBrowserBundle(filename) {
+  const code = fs.readFileSync(path.join(staticDir, filename), 'utf8');
+  const sandbox = {
+    TextEncoder,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Infinity,
+    parseInt
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.runInNewContext(code, sandbox, { filename });
+  return sandbox;
+}
+
+const helpersSandbox = loadBrowserBundle('helpers.js');
+const qrSandbox = loadBrowserBundle('qr.js');
+
+const H = helpersSandbox.PhoneMonHelpers;
+const QR = qrSandbox.PhoneMonQR;
+
+test('bundles export PhoneMonHelpers and PhoneMonQR globals', () => {
+  assert.ok(H, 'PhoneMonHelpers must exist');
+  assert.ok(QR, 'PhoneMonQR must exist');
+  assert.equal(typeof H.classifyReportFreshness, 'function');
+  assert.equal(typeof QR.renderSvg, 'function');
+});
+
+test('classifyReportFreshness handles missing, future, and exact threshold boundaries', () => {
+  const now = 1_700_000_000_000;
+  const min = 60_000;
+  const interval = 15; // 15m interval + 5m leeway -> 20m stale, 65m warn
+
+  assert.equal(H.classifyReportFreshness(0, interval, now), 'warn');
+  assert.equal(H.classifyReportFreshness(-1000, interval, now), 'warn');
+  assert.equal(H.classifyReportFreshness(Number.NaN, interval, now), 'warn');
+
+  // Clock ahead beyond 5-minute leeway returns stale.
+  assert.equal(H.classifyReportFreshness(now + 5 * min, interval, now), 'ok');
+  assert.equal(H.classifyReportFreshness(now + 5 * min + 1, interval, now), 'stale');
+
+  // Exact 1-missed check-in boundary (interval + 5m leeway = 20m).
+  assert.equal(H.classifyReportFreshness(now - 20 * min, interval, now), 'ok');
+  assert.equal(H.classifyReportFreshness(now - 20 * min - 1, interval, now), 'stale');
+
+  // Exact 4-missed check-ins boundary (4 * interval + 5m leeway = 65m).
+  assert.equal(H.classifyReportFreshness(now - 65 * min, interval, now), 'stale');
+  assert.equal(H.classifyReportFreshness(now - 65 * min - 1, interval, now), 'warn');
+
+  // Custom 30-minute interval: stale > 35m, warn > 125m.
+  assert.equal(H.classifyReportFreshness(now - 35 * min, 30, now), 'ok');
+  assert.equal(H.classifyReportFreshness(now - 35 * min - 1, 30, now), 'stale');
+  assert.equal(H.classifyReportFreshness(now - 125 * min, 30, now), 'stale');
+  assert.equal(H.classifyReportFreshness(now - 125 * min - 1, 30, now), 'warn');
+});
+
+test('formatLastSeenText formats never, clock ahead, just now, and elapsed minutes', () => {
+  const now = 1_700_000_000_000;
+  const min = 60_000;
+
+  assert.equal(H.formatLastSeenText(0, now), 'Never');
+  assert.equal(H.formatLastSeenText(-50, now), 'Never');
+  assert.equal(H.formatLastSeenText(now + 6 * min, now), 'clock ahead');
+  assert.equal(H.formatLastSeenText(now - 30_000, now), 'just now');
+  assert.equal(H.formatLastSeenText(now - 10 * min, now), '10m ago');
+  assert.equal(H.formatLastSeenText(now - 125 * min, now), '2h 5m ago');
+});
+
+test('aggregateProfileFreshness computes worst severity and device counts across a profile', () => {
+  const now = 1_700_000_000_000;
+  const min = 60_000;
+
+  const empty = H.aggregateProfileFreshness([], now);
+  assert.equal(empty.freshness, 'warn');
+  assert.equal(empty.newestMs, 0);
+
+  const allOk = H.aggregateProfileFreshness(
+    [
+      { last_seen_ms: now - 2 * min, paired: true, latest_heartbeat: { report_interval_minutes: 15 } },
+      { last_seen_ms: now - 10 * min, paired: true, latest_heartbeat: { report_interval_minutes: 15 } }
+    ],
+    now
+  );
+  assert.equal(allOk.freshness, 'ok');
+  assert.equal(allOk.overdueCount, 0);
+  assert.equal(allOk.staleCount, 0);
+  assert.equal(allOk.unpairedCount, 0);
+  assert.equal(allOk.newestMs, now - 2 * min);
+
+  // One online device must not mask an offline or unpaired device in the same profile.
+  const mixed = H.aggregateProfileFreshness(
+    [
+      { last_seen_ms: now - 1 * min, paired: true, latest_heartbeat: { report_interval_minutes: 15 } },
+      { last_seen_ms: now - 25 * min, paired: true, latest_heartbeat: { report_interval_minutes: 15 } },
+      { last_seen_ms: now - 120 * min, paired: false, latest_heartbeat: { report_interval_minutes: 15 } }
+    ],
+    now
+  );
+  assert.equal(mixed.freshness, 'warn');
+  assert.equal(mixed.overdueCount, 1);
+  assert.equal(mixed.staleCount, 1);
+  assert.equal(mixed.staleOrOverdueCount, 2);
+  assert.equal(mixed.unpairedCount, 1);
+  assert.equal(mixed.newestMs, now - 1 * min);
+});
+
+test('isEmptyFutureBucket returns true only for empty future buckets', () => {
+  const now = 1_700_000_000_000;
+  const futureStart = now + 60_000;
+  const pastStart = now - 60_000;
+
+  const emptyFuture = {
+    start_ms: futureStart,
+    status: 'missing',
+    screen_on_ms: 0,
+    foreground_ms: 0,
+    pip_ms: 0,
+    locked_media_ms: 0,
+    hotspot_ms: 0,
+    heartbeat_count: 0,
+    server_checkin_count: 0,
+    missed_checkin: false,
+    tamper_events: []
+  };
+
+  assert.equal(H.isEmptyFutureBucket(emptyFuture, now), true);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, start_ms: pastStart }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, status: 'alive' }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, status: 'degraded' }, now), false);
+  assert.equal(
+    H.isEmptyFutureBucket({ ...emptyFuture, tamper_events: [{ id: 1 }] }, now),
+    false
+  );
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, missed_checkin: true }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, heartbeat_count: 1 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, server_checkin_count: 1 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, screen_on_ms: 5000 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, foreground_ms: 5000 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, pip_ms: 1000 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, locked_media_ms: 1000 }, now), false);
+  assert.equal(H.isEmptyFutureBucket({ ...emptyFuture, hotspot_ms: 1000 }, now), false);
+  assert.equal(
+    H.isEmptyFutureBucket({ ...emptyFuture, apps: { 'com.example': 1000 } }, now),
+    false
+  );
+});
+
+test('escapeHtml neutralizes HTML and attribute XSS vectors', () => {
+  assert.equal(
+    H.escapeHtml('<script>alert("xss")</script>'),
+    '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'
+  );
+  assert.equal(H.escapeHtml(`a & 'b'`), 'a &amp; &#39;b&#39;');
+  assert.equal(H.escapeHtml(null), '');
+  assert.equal(H.escapeHtml(undefined), '');
+  assert.equal(H.escapeHtml(42), '42');
+});
+
+test('fmtMinutes and fmtDuration format boundary and negative values', () => {
+  assert.equal(H.fmtMinutes(-5), '0m');
+  assert.equal(H.fmtMinutes(0), '0m');
+  assert.equal(H.fmtMinutes(59), '59m');
+  assert.equal(H.fmtMinutes(60), '1h');
+  assert.equal(H.fmtMinutes(379), '6h 19m');
+  assert.equal(H.fmtMinutes(1440), '1d');
+  assert.equal(H.fmtMinutes(1505), '1d 1h 5m');
+  assert.equal(H.fmtMinutes(Number.NaN), '0m');
+
+  assert.equal(H.fmtDuration(undefined), '0m');
+  assert.equal(H.fmtDuration(-1000), '0m');
+  assert.equal(H.fmtDuration(0), '0m');
+  assert.equal(H.fmtDuration(45_000), '45s');
+  assert.equal(H.fmtDuration(60_000), '1m');
+  assert.equal(H.fmtDuration(95_000), '1m 35s');
+  assert.equal(H.fmtDuration(59 * 60_000), '59m');
+  assert.equal(H.fmtDuration(60 * 60_000), '1h');
+  assert.equal(H.fmtDuration(379 * 60_000), '6h 19m');
+  assert.equal(H.fmtDuration(1440 * 60_000), '1d');
+  assert.equal(H.fmtDuration(1505 * 60_000), '1d 1h 5m');
+});
+
+test('parseLocalDayRange and shiftLocalISO handle 1d, 7d, rollover, and invalid dates', () => {
+  const oneDay = H.parseLocalDayRange('2026-06-15', 1);
+  assert.ok(oneDay);
+  assert.equal(oneDay.end - oneDay.start, 24 * 60 * 60 * 1000);
+
+  const sevenDays = H.parseLocalDayRange('2026-06-15', 7);
+  assert.ok(sevenDays);
+  assert.equal(sevenDays.end - sevenDays.start, 7 * 24 * 60 * 60 * 1000);
+
+  assert.equal(H.parseLocalDayRange('2026-02-30', 1), null);
+  assert.equal(H.parseLocalDayRange('not-a-date', 1), null);
+  assert.equal(H.parseLocalDayRange('', 1), null);
+
+  assert.equal(H.shiftLocalISO('2026-06-15', -1), '2026-06-14');
+  assert.equal(H.shiftLocalISO('2026-06-15', 1), '2026-06-16');
+  assert.equal(H.shiftLocalISO('2026-01-01', -1), '2025-12-31');
+  assert.equal(H.shiftLocalISO('2026-02-30', 1), null);
+  assert.equal(H.shiftLocalISO('bad', 1), null);
+});
+
+test('validateAutoRefreshMinutes accepts allowed values and rejects invalid or oversized inputs', () => {
+  const allowed = [0, 5, 10, 15, 30, 60, 120, 240, 480];
+  assert.equal(H.validateAutoRefreshMinutes('0', allowed, 15), 0);
+  assert.equal(H.validateAutoRefreshMinutes('5', allowed, 15), 5);
+  assert.equal(H.validateAutoRefreshMinutes('480', allowed, 15), 480);
+  assert.equal(H.validateAutoRefreshMinutes('7', allowed, 15), 15);
+  assert.equal(H.validateAutoRefreshMinutes('35792', allowed, 15), 15);
+  assert.equal(H.validateAutoRefreshMinutes('abc', allowed, 15), 15);
+  assert.equal(H.validateAutoRefreshMinutes(null, allowed, 15), 15);
+  assert.equal(H.validateAutoRefreshMinutes('', allowed, 15), 15);
+  assert.equal(H.validateAutoRefreshMinutes(-10, allowed, 15), 15);
+});
+
+test('shouldPersistPairIngestUrl clears default or empty URLs and normalizes custom URLs', () => {
+  const defUrl = 'https://mon.example.com/ingest/v1';
+  assert.equal(H.shouldPersistPairIngestUrl('', defUrl), null);
+  assert.equal(H.shouldPersistPairIngestUrl('   ', defUrl), null);
+  assert.equal(H.shouldPersistPairIngestUrl('https://MON.EXAMPLE.COM/ingest/v1///', defUrl), null);
+  assert.equal(
+    H.shouldPersistPairIngestUrl(' https://custom.example.com/ingest/v1/ ', defUrl),
+    'https://custom.example.com/ingest/v1'
+  );
+});
+
+test('PhoneMonQR.renderSvg handles Version 1, Version 12 boundary, overflow, and ariaLabel escaping', () => {
+  const v1Svg = QR.renderSvg('hello', 200);
+  assert.match(v1Svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 29 29" width="200" height="200" role="img" aria-label="Device pairing QR code" class="qr-svg">/);
+  assert.match(v1Svg, /<\/svg>$/);
+
+  // Version 12 EC Level M holds 287 UTF-8 bytes (290 data codewords minus 3 header/length bytes).
+  const maxPayload = 'a'.repeat(287);
+  const v12Svg = QR.renderSvg(maxPayload, 212, 'Settings unlock QR code');
+  // Version 12 size = 12 * 4 + 17 = 65; plus 4-module quiet zone on each side = 73.
+  assert.match(v12Svg, /viewBox="0 0 73 73"/);
+  assert.match(v12Svg, /aria-label="Settings unlock QR code"/);
+
+  // Overflow beyond 287 bytes must throw.
+  assert.throws(() => QR.renderSvg('a'.repeat(288), 212), /exceeds supported length/);
+
+  // Custom ariaLabel must escape HTML attribute special characters.
+  const escapedSvg = QR.renderSvg('test', 180, 'Unlock "A" & <B>');
+  assert.match(escapedSvg, /aria-label="Unlock &quot;A&quot; &amp; &lt;B&gt;"/);
+});

@@ -173,7 +173,7 @@
       </details>
 
       <details class="card profile-panel" id="pairingPanel">
-        <summary>Device Pairing (QR Code) and Security Alerts</summary>
+        <summary>Device Pairing (QR Code) and Security Alerts <span class="pill warn" id="tamperCountBadge" hidden></span></summary>
         <div class="profile-controls">
           <div class="field-group">
             <label for="pairIngestUrlInput">Public Ingest URL (encoded in QR)</label>
@@ -213,6 +213,7 @@
     </div>
   </main>
 
+  <script src="/helpers.js" defer></script>
   <script src="/qr.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
