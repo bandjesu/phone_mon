@@ -59,7 +59,7 @@ class MediaSessionTracker(
                     mediaArtist = artist
                 )
             } else if (existing.mediaTitle != title || existing.mediaArtist != artist) {
-                // Split the session when the track or episode changes so each title/artist is tracked cleanly.
+                // Split the session when the track or episode changes so the tracker records each title and artist separately.
                 completed.addAll(buildRecords(existing, nowMs))
                 active[pkg] = ActivePlay(
                     packageName = pkg,

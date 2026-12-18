@@ -8,7 +8,7 @@ import (
 func TestStaticFSEmbedsAssets(t *testing.T) {
 	t.Parallel()
 	staticFS := StaticFS()
-	assets := []string{"index.html", "app.css", "app.js"}
+	assets := []string{"index.html", "app.css", "app.js", "qr.js"}
 
 	for _, name := range assets {
 		t.Run(name, func(t *testing.T) {

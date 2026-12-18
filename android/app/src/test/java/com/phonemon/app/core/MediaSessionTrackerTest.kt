@@ -212,4 +212,16 @@ class MediaSessionTrackerTest {
         assertEquals(earlierMs, next[0].startMs)
         assertEquals(earlierMs + 25_000L, next[0].endMs)
     }
+
+    @Test
+    fun sanitizeMetadataCollapsesWhitespaceAndEnforcesLengthCap() {
+        assertEquals("", MediaSessionTracker.sanitizeMetadata(null))
+        assertEquals("", MediaSessionTracker.sanitizeMetadata("   \t\n  "))
+        assertEquals("Song Title", MediaSessionTracker.sanitizeMetadata("  Song \t\n  Title  "))
+
+        val longTitle = "A".repeat(200)
+        val sanitized = MediaSessionTracker.sanitizeMetadata("  $longTitle  ")
+        assertEquals(128, sanitized.length)
+        assertEquals("A".repeat(128), sanitized)
+    }
 }

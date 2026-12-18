@@ -1,6 +1,7 @@
 package com.phonemon.app.security
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URLEncoder
@@ -103,7 +104,7 @@ class UnlockQrVerifierTest {
             isNonceUsed = { it == "nonce-used-12345" }
         )
         assertTrue(reused is UnlockQrVerifier.VerifyResult.Rejected)
-        assertTrue((reused as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("already been used"))
+        assertTrue((reused as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("already used"))
 
         val wrongDevice = UnlockQrVerifier.verify(
             rawQr = qr,
@@ -123,5 +124,28 @@ class UnlockQrVerifierTest {
             isNonceUsed = { false }
         )
         assertTrue(wrongSig is UnlockQrVerifier.VerifyResult.Rejected)
+    }
+
+    @Test
+    fun rejectsMalformedPercentEncodingWithoutCrashing() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val malformedPayloads = listOf(
+            "phonemon://unlock?ts=1700000000000&nonce=bad%ZZnonce&sig=AAAA",
+            "phonemon://unlock?ts=1700000000000&nonce=trailing%&sig=AAAA",
+            "phonemon://unlock?bad%ZZkey=1&ts=1700000000000&nonce=validnonce1&sig=AAAA",
+            "phonemon://unlock?trailing%=1&ts=1700000000000&nonce=validnonce1&sig=AAAA"
+        )
+        for (raw in malformedPayloads) {
+            assertNull(UnlockQrVerifier.parse(raw))
+            val res = UnlockQrVerifier.verify(
+                rawQr = raw,
+                expectedDeviceId = "alex-pixel",
+                unlockPublicKeySpkiB64 = pubB64,
+                nowMs = 1_700_000_005_000L,
+                isNonceUsed = { false }
+            )
+            assertTrue(res is UnlockQrVerifier.VerifyResult.Rejected)
+        }
     }
 }

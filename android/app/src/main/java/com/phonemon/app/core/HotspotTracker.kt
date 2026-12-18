@@ -27,12 +27,19 @@ class HotspotTracker {
             active = true
             startMs = nowMs
             this.source = cleanSource
+        } else if (nowMs < startMs) {
+            startMs = nowMs
         }
         return emptyList()
     }
 
     fun checkpoint(nowMs: Long): List<HotspotSessionRecord> {
-        if (!active || nowMs - startMs < MIN_DURATION_MS) return emptyList()
+        if (!active) return emptyList()
+        if (nowMs < startMs) {
+            startMs = nowMs
+            return emptyList()
+        }
+        if (nowMs - startMs < MIN_DURATION_MS) return emptyList()
         val out = buildRecords(startMs, nowMs, source)
         startMs = nowMs
         return out
@@ -51,7 +58,8 @@ class HotspotTracker {
         rawEndMs: Long,
         src: String
     ): List<HotspotSessionRecord> {
-        if (rawEndMs - rawStartMs < MIN_DURATION_MS) return emptyList()
+        val durationMs = rawEndMs - rawStartMs
+        if (durationMs < MIN_DURATION_MS || durationMs > MAX_SPAN_MS) return emptyList()
         val out = mutableListOf<HotspotSessionRecord>()
         var cursor = rawStartMs
         while (rawEndMs - cursor >= MIN_DURATION_MS) {
@@ -70,6 +78,7 @@ class HotspotTracker {
     }
 
     companion object {
+        private const val MAX_SPAN_MS = UsageEventParser.MAX_SPAN_MS
         private const val MIN_DURATION_MS = 1_000L
         private const val MAX_SESSION_MS = 23L * 60L * 60L * 1000L
 

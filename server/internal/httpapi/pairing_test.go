@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -190,18 +191,22 @@ func TestCryptographicPairingAndAntiTamperEnforcement(t *testing.T) {
 		t.Fatalf("expected 401 for tampered body, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 9. Stale timestamp (>10m skew) fails with 401.
-	if rec := sendSignedReport(b2, "kid-pixel-cn", realPriv, nowMs-(11*60*1000), 2, false); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for stale timestamp, got %d: %s", rec.Code, rec.Body.String())
+	// 9. Exact 5-minute clock skew boundary: 5m+1ms fails with 401, and 5m succeeds with 200.
+	if rec := sendSignedReport(b2, "kid-pixel-cn", realPriv, nowMs-deviceauth.MaxClockSkewMs-1, 2, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for 5m+1ms timestamp skew, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bBoundary := model.ReportBatch{BatchID: "b2-boundary", DeviceID: "kid-pixel", SentAtMs: nowMs - deviceauth.MaxClockSkewMs}
+	if rec := sendSignedReport(bBoundary, "kid-pixel-cn", realPriv, nowMs-deviceauth.MaxClockSkewMs, 2, false); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for exact 5m timestamp skew, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 10. Signed ping returns paired_verified=true.
-	pingCanonical := deviceauth.CanonicalRequestPayload("GET", "/ingest/v1/ping", "kid-pixel", nowMs, 2, deviceauth.SHA256Hex(nil))
+	pingCanonical := deviceauth.CanonicalRequestPayload("GET", "/ingest/v1/ping", "kid-pixel", nowMs, 3, deviceauth.SHA256Hex(nil))
 	pingReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-pixel", nil)
 	pingReq.Header.Set("X-Client-Cert-CN", "kid-pixel-cn")
 	pingReq.Header.Set("X-PhoneMon-Device-Id", "kid-pixel")
 	pingReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
-	pingReq.Header.Set("X-PhoneMon-Seq", "2")
+	pingReq.Header.Set("X-PhoneMon-Seq", "3")
 	pingReq.Header.Set("X-PhoneMon-Signature", sign(realPriv, pingCanonical))
 	pingRec := httptest.NewRecorder()
 	h.ServeHTTP(pingRec, pingReq)
@@ -268,7 +273,7 @@ func TestMixedModeSignatureEnforcement(t *testing.T) {
 		return rec
 	}
 
-	// Unpaired device is accepted unsigned when RequireDeviceSig is false.
+	// The server accepts unsigned reports from an unpaired device when RequireDeviceSig is false.
 	if rec := postUnsigned("u-1", "unpaired-dev", "unpaired-cn"); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for unpaired device in mixed mode, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -321,7 +326,7 @@ func TestMixedModeSignatureEnforcement(t *testing.T) {
 		t.Fatalf("pair device failed: %d %s", pairRec.Code, pairRec.Body.String())
 	}
 
-	// Already-paired device must be rejected unsigned with 401 even when RequireDeviceSig is false.
+	// The server rejects unsigned reports from a paired device with 401 even when RequireDeviceSig is false.
 	if rec := postUnsigned("p-1", "paired-dev", "paired-cn"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unsigned report from paired device, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -442,7 +447,7 @@ func TestUnlockQrGenerationAndIntegrityAlerts(t *testing.T) {
 		Now:               func() time.Time { return time.UnixMilli(nowMs) },
 	})
 
-	// 1. Start pairing and complete pairing; verify unlock_public_key_spki_b64 is returned.
+	// 1. Start and complete pairing. Verify that the response includes unlock_public_key_spki_b64.
 	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader([]byte(`{"device_id":"kid-lock"}`)))
 	startReq.Header.Set("Content-Type", "application/json")
 	startRec := httptest.NewRecorder()
@@ -577,5 +582,194 @@ func TestUnlockQrGenerationAndIntegrityAlerts(t *testing.T) {
 	}
 	if !bytes.Contains(tamperRec.Body.Bytes(), []byte("db_integrity_tampered")) {
 		t.Fatalf("expected db_integrity_tampered event in tamper log, got: %s", tamperRec.Body.String())
+	}
+
+	// 4. Retrying the same batch_id with a newer sequence returns duplicate and does not duplicate db_integrity_tampered.
+	reqSig2, err := deviceauth.SignPayload(priv, deviceauth.CanonicalRequestPayload(http.MethodPost, "/ingest/v1/report", "kid-lock", nowMs, 2, bodyHash))
+	if err != nil {
+		t.Fatalf("sign duplicate report payload: %v", err)
+	}
+	dupReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(reportBody))
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Set("X-Client-Cert-CN", "kid-cn")
+	dupReq.Header.Set("X-PhoneMon-Device-Id", "kid-lock")
+	dupReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	dupReq.Header.Set("X-PhoneMon-Seq", "2")
+	dupReq.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(reqSig2))
+	dupRec := httptest.NewRecorder()
+	h.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusOK || !bytes.Contains(dupRec.Body.Bytes(), []byte(`"status":"duplicate"`)) {
+		t.Fatalf("expected 200 duplicate on retry, got %d: %s", dupRec.Code, dupRec.Body.String())
+	}
+	events, err := store.ListTamperEvents(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("list tamper events: %v", err)
+	}
+	integrityCount := 0
+	for _, ev := range events {
+		if ev.EventType == "db_integrity_tampered" {
+			integrityCount++
+		}
+	}
+	if integrityCount != 1 {
+		t.Fatalf("expected 1 db_integrity_tampered event after duplicate retry, got %d", integrityCount)
+	}
+}
+
+func TestSignedPingReplayMismatchAndHeaderValidation(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Pair kid-ping with a hardware key.
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", strings.NewReader(`{"device_id":"kid-ping"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start pairing failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var tokResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &tokResp); err != nil {
+		t.Fatalf("unmarshal pairing token: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	pairCanonical := deviceauth.CanonicalPairPayload("kid-ping", deviceauth.HashToken(tokResp.PairingToken), nowMs, deviceauth.SHA256Hex(spki))
+	pairSig, err := deviceauth.SignPayload(priv, pairCanonical)
+	if err != nil {
+		t.Fatalf("sign pair payload: %v", err)
+	}
+	pairBody, err := json.Marshal(model.PairRequest{
+		PairingToken:     tokResp.PairingToken,
+		DeviceID:         "kid-ping",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spki),
+		HardwareBacked:   true,
+		TimestampMs:      nowMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(pairSig),
+	})
+	if err != nil {
+		t.Fatalf("marshal pair request: %v", err)
+	}
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", "kid-ping-cn")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+
+	makeSignedPing := func(queryDev, hdrDev, certCN string, seq uint64) *http.Request {
+		canonical := deviceauth.CanonicalRequestPayload(http.MethodGet, "/ingest/v1/ping", hdrDev, nowMs, seq, deviceauth.SHA256Hex(nil))
+		sig, err := deviceauth.SignPayload(priv, canonical)
+		if err != nil {
+			t.Fatalf("sign ping: %v", err)
+		}
+		target := "/ingest/v1/ping"
+		if queryDev != "" {
+			target += "?device_id=" + queryDev
+		}
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("X-Client-Cert-CN", certCN)
+		req.Header.Set("X-PhoneMon-Device-Id", hdrDev)
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(sig))
+		return req
+	}
+
+	// 1. Signed ping with seq=1 succeeds.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, makeSignedPing("kid-ping", "kid-ping", "kid-ping-cn", 1))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on initial signed ping, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Replaying seq=1 fails with 409 Conflict and records ping_seq_replay.
+	recReplay := httptest.NewRecorder()
+	h.ServeHTTP(recReplay, makeSignedPing("kid-ping", "kid-ping", "kid-ping-cn", 1))
+	if recReplay.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on replayed signed ping, got %d: %s", recReplay.Code, recReplay.Body.String())
+	}
+
+	// 3. Cross-device query/header mismatch fails with 401 Unauthorized and records ping_device_mismatch.
+	recMismatch := httptest.NewRecorder()
+	h.ServeHTTP(recMismatch, makeSignedPing("other-device", "kid-ping", "kid-ping-cn", 2))
+	if recMismatch.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on signed ping device mismatch, got %d: %s", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// 4. Signed ping with wrong client cert CN fails with 403 Forbidden and records ping_cert_mismatch.
+	recCertMismatch := httptest.NewRecorder()
+	h.ServeHTTP(recCertMismatch, makeSignedPing("kid-ping", "kid-ping", "attacker-cn", 2))
+	if recCertMismatch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on signed ping cert mismatch, got %d: %s", recCertMismatch.Code, recCertMismatch.Body.String())
+	}
+
+	// 5. Empty X-PhoneMon-Signature header on ping fails with 401 instead of falling back to unsigned.
+	emptySigReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-ping", nil)
+	emptySigReq.Header.Set("X-Client-Cert-CN", "kid-ping-cn")
+	emptySigReq.Header.Set("X-PhoneMon-Signature", "   ")
+	emptySigRec := httptest.NewRecorder()
+	h.ServeHTTP(emptySigRec, emptySigReq)
+	if emptySigRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for empty X-PhoneMon-Signature header, got %d: %s", emptySigRec.Code, emptySigRec.Body.String())
+	}
+
+	// 6. Duplicate X-PhoneMon-Signature header fails with 400 Bad Request on both ping and report.
+	dupPingReq := makeSignedPing("kid-ping", "kid-ping", "kid-ping-cn", 3)
+	dupPingReq.Header.Add("X-PhoneMon-Signature", "extra-sig")
+	dupPingRec := httptest.NewRecorder()
+	h.ServeHTTP(dupPingRec, dupPingReq)
+	if dupPingRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate X-PhoneMon-Signature on ping, got %d: %s", dupPingRec.Code, dupPingRec.Body.String())
+	}
+
+	repBody, err := json.Marshal(model.ReportBatch{BatchID: "b-dup-hdr", DeviceID: "kid-ping", SentAtMs: nowMs})
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	dupRepReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(repBody))
+	dupRepReq.Header.Set("Content-Type", "application/json")
+	dupRepReq.Header.Set("X-Client-Cert-CN", "kid-ping-cn")
+	dupRepReq.Header.Add("X-PhoneMon-Signature", "sig-a")
+	dupRepReq.Header.Add("X-PhoneMon-Signature", "sig-b")
+	dupRepRec := httptest.NewRecorder()
+	h.ServeHTTP(dupRepRec, dupRepReq)
+	if dupRepRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate X-PhoneMon-Signature on report, got %d: %s", dupRepRec.Code, dupRepRec.Body.String())
+	}
+
+	// Verify tamper events include ping_seq_replay, ping_device_mismatch, and ping_cert_mismatch.
+	events, err := store.ListTamperEvents(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("list tamper events: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, ev := range events {
+		seen[ev.EventType] = true
+	}
+	for _, want := range []string{"ping_seq_replay", "ping_device_mismatch", "ping_cert_mismatch"} {
+		if !seen[want] {
+			t.Fatalf("expected tamper event %q, got %+v", want, events)
+		}
 	}
 }

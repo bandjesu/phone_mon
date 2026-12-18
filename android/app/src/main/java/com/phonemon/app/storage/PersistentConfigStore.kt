@@ -34,6 +34,7 @@ class PersistentConfigStore(private val file: File) {
                 val raw = file.readText(Charsets.UTF_8)
                 parseSnapshot(raw)
             } catch (_: Exception) {
+                // Return null when the backup file is unreadable or corrupt so the caller uses SharedPreferences.
                 null
             }
         }
@@ -58,6 +59,7 @@ class PersistentConfigStore(private val file: File) {
                 }
             } catch (e: IOException) {
                 if (tmp.exists()) {
+                    // Delete the partial temp file on failure. The next save overwrites it if delete returns false.
                     tmp.delete()
                 }
                 throw e

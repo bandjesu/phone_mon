@@ -63,4 +63,49 @@ class LocalActivityAggregatorTest {
         assertEquals("2h", LocalActivityAggregator.formatDuration(120 * minMs))
         assertEquals("1h 25m", LocalActivityAggregator.formatDuration(85 * minMs))
     }
+
+    @Test
+    fun returnsEmptySummaryWhenDayEndIsNotAfterDayStart() {
+        val apps = listOf(
+            AppSessionRecord("a1", "com.whatsapp", "WhatsApp", dayStart, dayStart + 10 * minMs, "foreground")
+        )
+        for (invalidEnd in listOf(dayStart, dayStart - minMs)) {
+            val summary = LocalActivityAggregator.summarizeDay(dayStart, invalidEnd, apps, emptyList(), emptyList())
+            assertEquals(0L, summary.totalScreenMs)
+            assertEquals(0L, summary.totalForegroundMs)
+            assertEquals(0L, summary.totalPipMs)
+            assertEquals(0L, summary.totalLockedMediaMs)
+            assertEquals(0, summary.buckets.size)
+            assertEquals(0, summary.appTotals.size)
+        }
+    }
+
+    @Test
+    fun clipsCrossMidnightSessionsToDayBounds() {
+        val apps = listOf(
+            // Starts 10m before midnight and ends 20m after midnight -> 20m inside day.
+            AppSessionRecord("a1", "com.whatsapp", "WhatsApp", dayStart - 10 * minMs, dayStart + 20 * minMs, "foreground"),
+            // Starts 15m before next midnight and ends 30m after -> 15m inside day.
+            AppSessionRecord("a2", "com.google.android.youtube", "YouTube", dayEnd - 15 * minMs, dayEnd + 30 * minMs, "foreground")
+        )
+        val pips = listOf(
+            PipSessionRecord("p1", "com.netflix.mediaclient", "Netflix", "com.whatsapp", "WhatsApp", dayStart - 5 * minMs, dayStart + 5 * minMs, "accessibility")
+        )
+        val media = listOf(
+            MediaSessionRecord("m1", "com.spotify.music", "Spotify", dayEnd - 10 * minMs, dayEnd + 10 * minMs, "locked", "earphones_bt")
+        )
+
+        val summary = LocalActivityAggregator.summarizeDay(dayStart, dayEnd, apps, pips, media)
+        assertEquals(96, summary.buckets.size)
+        assertEquals(35 * minMs, summary.totalForegroundMs)
+        assertEquals(35 * minMs, summary.totalScreenMs)
+        assertEquals(5 * minMs, summary.totalPipMs)
+        assertEquals(10 * minMs, summary.totalLockedMediaMs)
+
+        assertEquals(15 * minMs, summary.buckets[0].screenMs)
+        assertEquals(5 * minMs, summary.buckets[0].pipMs)
+        assertEquals(5 * minMs, summary.buckets[1].screenMs)
+        assertEquals(15 * minMs, summary.buckets[95].screenMs)
+        assertEquals(10 * minMs, summary.buckets[95].lockedMediaMs)
+    }
 }

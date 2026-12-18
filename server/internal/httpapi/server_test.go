@@ -719,6 +719,51 @@ func TestCSRFProtectionAndContentType(t *testing.T) {
 			wantCode:    http.StatusForbidden,
 		},
 		{
+			name:        "non-http Origin scheme rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "ftp://example.com",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "Origin with userinfo rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "http://user@example.com",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "Origin with path rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "http://example.com/path",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "Origin with query rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "http://example.com?q=1",
+			wantCode:    http.StatusForbidden,
+		},
+		{
+			name:        "Origin with fragment rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/profiles",
+			body:        `{"profile_id":"alex","display_name":"Alex"}`,
+			contentType: "application/json",
+			origin:      "http://example.com#frag",
+			wantCode:    http.StatusForbidden,
+		},
+		{
 			name:        "text/plain Content-Type rejected with 415",
 			method:      http.MethodPost,
 			path:        "/api/v1/profiles",
@@ -960,5 +1005,93 @@ func TestTimelineHealthQueryErrorMessage(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "server failed to query health data") {
 			t.Fatalf("%s: expected health query error message, got %s", query, rec.Body.String())
 		}
+	}
+}
+
+func TestStartUnlockErrorMethodAndCSRFPaths(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+		Now:   func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	// 1. Wrong method returns 405 with Allow: POST.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/unlock/start", nil)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /api/v1/unlock/start, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	if got := getRec.Header().Get("Allow"); got != http.MethodPost {
+		t.Fatalf("expected Allow=POST, got %q", got)
+	}
+
+	// 2. CSRF protection rejects cross-site Sec-Fetch-Site and malformed Origin with 403.
+	sfsReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(`{"device_id":"kid-1"}`))
+	sfsReq.Header.Set("Content-Type", "application/json")
+	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsRec := httptest.NewRecorder()
+	h.ServeHTTP(sfsRec, sfsReq)
+	if sfsRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site unlock start, got %d: %s", sfsRec.Code, sfsRec.Body.String())
+	}
+
+	originReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(`{"device_id":"kid-1"}`))
+	originReq.Header.Set("Content-Type", "application/json")
+	originReq.Header.Set("Origin", "https://evil.example")
+	originRec := httptest.NewRecorder()
+	h.ServeHTTP(originRec, originReq)
+	if originRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin on unlock start, got %d: %s", originRec.Code, originRec.Body.String())
+	}
+
+	// 3. Unsupported Content-Type returns 415.
+	ctReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(`{"device_id":"kid-1"}`))
+	ctReq.Header.Set("Content-Type", "text/plain")
+	ctRec := httptest.NewRecorder()
+	h.ServeHTTP(ctRec, ctReq)
+	if ctRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain unlock start, got %d: %s", ctRec.Code, ctRec.Body.String())
+	}
+
+	// 4. Invalid JSON and invalid device_id return 400.
+	for _, body := range []string{`{bad`, `{"device_id":"bad/id"}`, `{"unknown":1}`} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %s: expected 400, got %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Oversized body returns 413.
+	oversized := `{"device_id":"` + strings.Repeat("a", 16*1024+128) + `"}`
+	bigReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(oversized))
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized unlock start, got %d: %s", bigRec.Code, bigRec.Body.String())
+	}
+
+	// 6. Store failure returns 500.
+	closedStore, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := closedStore.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+	errHandler := httpapi.NewHandler(httpapi.Config{
+		Store: closedStore,
+		Now:   func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+	errReq := httptest.NewRequest(http.MethodPost, "/api/v1/unlock/start", strings.NewReader(`{"device_id":"kid-1"}`))
+	errReq.Header.Set("Content-Type", "application/json")
+	errRec := httptest.NewRecorder()
+	errHandler.ServeHTTP(errRec, errReq)
+	if errRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on unlock key load failure, got %d: %s", errRec.Code, errRec.Body.String())
 	}
 }

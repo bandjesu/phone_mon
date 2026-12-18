@@ -154,6 +154,10 @@ button:hover {
   border-color: var(--color-destructive);
 }
 
+.btn-inline-gap {
+  margin-right: 6px;
+}
+
 main {
   max-width: 1280px;
   margin: 0 auto;
@@ -499,6 +503,14 @@ tr:last-child td {
   font-weight: 600;
 }
 
+.checkbox-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  padding-bottom: 8px;
+}
+
 .profile-tables {
   display: grid;
   gap: 16px;
@@ -546,6 +558,15 @@ tr:last-child td {
 .token-meta p {
   margin: 0 0 8px 0;
   color: var(--color-muted-fg);
+}
+
+.token-meta .token-summary {
+  font-size: 12px;
+}
+
+.token-meta .token-warning {
+  color: #fca5a5;
+  font-weight: 600;
 }
 
 .token-code {

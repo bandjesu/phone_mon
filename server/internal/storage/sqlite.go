@@ -52,6 +52,7 @@ type Store interface {
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
 	RecordServerCheckin(ctx context.Context, deviceID, endpoint, clientCertCN string, receivedAtMs int64) error
+	RecordSignedServerCheckin(ctx context.Context, deviceID, endpoint, clientCertCN string, receivedAtMs int64, seq uint64) error
 	QueryHealth(ctx context.Context, deviceID string, startMs, endMs int64) (
 		[]model.Heartbeat, []model.ServerCheckin, error,
 	)
@@ -123,17 +124,48 @@ func OpenSQLite(dsn string) (*SQLiteStore, error) {
 }
 
 func ensureDBFile(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("create sqlite file: %w", err)
+	if err := rejectSQLiteSymlinks(path); err != nil {
+		return err
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close sqlite file: %w", err)
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return fmt.Errorf("create sqlite file %s: %w", p, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close sqlite file %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+func rejectSQLiteSymlinks(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := rejectSymlink(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect sqlite file %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("sqlite file %s must not be a symlink", path)
 	}
 	return nil
 }
 
 func chmodSQLiteFiles(path string) error {
+	if err := rejectSQLiteSymlinks(path); err != nil {
+		return err
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		return fmt.Errorf("chmod sqlite file: %w", err)
 	}
@@ -1404,21 +1436,31 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 	return media, nil
 }
 
-// RecordServerCheckin records a server contact for a known device.
+// RecordServerCheckin records a server contact for a known device inside one transaction.
 // It resolves an empty deviceID by clientCertCN and ignores unknown devices.
 // It returns ErrDeviceOwnerMismatch when clientCertCN conflicts with the recorded device owner.
 func (s *SQLiteStore) RecordServerCheckin(
 	ctx context.Context,
 	deviceID, endpoint, clientCertCN string,
 	receivedAtMs int64,
-) error {
+) (retErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
 
 	targetID := deviceID
 	if targetID != "" {
 		var existingCN string
-		err := s.db.QueryRowContext(
+		err := tx.QueryRowContext(
 			ctx,
 			`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
 			targetID,
@@ -1433,7 +1475,7 @@ func (s *SQLiteStore) RecordServerCheckin(
 			return ErrDeviceOwnerMismatch
 		}
 	} else if clientCertCN != "" {
-		err := s.db.QueryRowContext(
+		err := tx.QueryRowContext(
 			ctx,
 			`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
 			clientCertCN,
@@ -1449,18 +1491,102 @@ func (s *SQLiteStore) RecordServerCheckin(
 		return nil
 	}
 
-	if _, err := s.db.ExecContext(
+	if err := insertServerCheckinTx(ctx, tx, targetID, endpoint, clientCertCN, receivedAtMs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+// RecordSignedServerCheckin checks last_seq and records a server contact in one transaction.
+// It returns ErrNotFound for unpaired devices, ErrSequenceReplay on replay, and ErrDeviceOwnerMismatch on owner conflict.
+func (s *SQLiteStore) RecordSignedServerCheckin(
+	ctx context.Context,
+	deviceID, endpoint, clientCertCN string,
+	receivedAtMs int64,
+	seq uint64,
+) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback tx: %w", rbErr)
+		}
+	}()
+
+	var lastSeq int64
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT last_seq FROM device_keys WHERE device_id = ?`,
+		deviceID,
+	).Scan(&lastSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("query device sequence: %w", err)
+	}
+	if seq == 0 || int64(seq) <= lastSeq {
+		return ErrSequenceReplay
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE device_keys SET last_seq = ? WHERE device_id = ?`,
+		int64(seq), deviceID,
+	); err != nil {
+		return fmt.Errorf("advance device sequence: %w", err)
+	}
+
+	var existingCN string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&existingCN)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("query device owner: %w", err)
+	}
+	if clientCertCN != "" && existingCN != "" && existingCN != clientCertCN {
+		return ErrDeviceOwnerMismatch
+	}
+
+	if err := insertServerCheckinTx(ctx, tx, deviceID, endpoint, clientCertCN, receivedAtMs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+func insertServerCheckinTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	deviceID, endpoint, clientCertCN string,
+	receivedAtMs int64,
+) error {
+	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT OR IGNORE INTO server_checkins(device_id, received_at_ms, endpoint, client_cert_cn)
 		 VALUES (?, ?, ?, ?)`,
-		targetID, receivedAtMs, endpoint, clientCertCN,
+		deviceID, receivedAtMs, endpoint, clientCertCN,
 	); err != nil {
 		return fmt.Errorf("record server checkin: %w", err)
 	}
-	if _, err := s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE devices SET last_seen_ms = MAX(last_seen_ms, ?) WHERE device_id = ?`,
-		receivedAtMs, targetID,
+		receivedAtMs, deviceID,
 	); err != nil {
 		return fmt.Errorf("update device last_seen_ms: %w", err)
 	}

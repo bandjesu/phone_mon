@@ -92,6 +92,7 @@ object SyncRunner {
 
     private val syncInProgress = AtomicBoolean(false)
     private val collectionLock = Any()
+    private val networkLock = Any()
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
     private const val INITIAL_LOOKBACK_MS = 24L * 60L * 60L * 1000L
@@ -170,6 +171,7 @@ object SyncRunner {
         val bootCount = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         } catch (_: Exception) {
+            // Return -1 when Android blocks BOOT_COUNT reads from unprivileged apps.
             -1
         }
         val res = ClockJumpDetector.evaluate(
@@ -250,15 +252,19 @@ object SyncRunner {
         }
     }
 
-    fun pairDevice(context: Context, rawPairingToken: String): Outcome {
+    fun pairDevice(context: Context, rawPairingToken: String): Outcome = synchronized(networkLock) {
         val token = rawPairingToken.trim()
         if (token.isEmpty()) {
-            return Outcome(false, "Enter a one-time pairing token from the dashboard.", SyncOutcomeKind.PERMANENT_FAILURE)
+            return@synchronized Outcome(
+                false,
+                "Enter a one-time pairing token from the dashboard.",
+                SyncOutcomeKind.PERMANENT_FAILURE
+            )
         }
         val config = AppConfig(context)
         val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
         if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
-            return Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+            return@synchronized Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
         }
         val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
 
@@ -266,10 +272,10 @@ object SyncRunner {
         val keyStore = DeviceKeyStore()
         var stagingAlias: String? = null
         var aliasSwitched = false
-        return try {
+        try {
             val deviceIdValidation = ConfigValidator.validateDeviceId(config.deviceId)
             if (deviceIdValidation is ConfigValidator.ValidationResult.Invalid) {
-                return Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+                return@synchronized Outcome(false, deviceIdValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
             }
             val deviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
 
@@ -327,7 +333,7 @@ object SyncRunner {
                         val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
                         Outcome(
                             true,
-                            "Paired ($hwLabel, fp=${keyMaterial.fingerprintHex}). Settings are now locked.",
+                            "Paired ($hwLabel, fp=${keyMaterial.fingerprintHex}). PhoneMon locked device settings.",
                             SyncOutcomeKind.SUCCESS
                         )
                     } else {
@@ -358,16 +364,16 @@ object SyncRunner {
         }
     }
 
-    fun ping(context: Context): Outcome {
+    fun ping(context: Context): Outcome = synchronized(networkLock) {
         val config = AppConfig(context)
         val urlValidation = ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl)
         if (urlValidation is ConfigValidator.ValidationResult.Invalid) {
-            return Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
+            return@synchronized Outcome(false, urlValidation.reason, SyncOutcomeKind.PERMANENT_FAILURE)
         }
         val baseUrl = (urlValidation as ConfigValidator.ValidationResult.Valid).normalized
 
         var client: OkHttpClient? = null
-        return try {
+        try {
             client = buildHttpClient(context)
             val deviceId = config.deviceId
             val validDevice = ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid
@@ -426,6 +432,16 @@ object SyncRunner {
             return Outcome(false, "Sync is already running.", SyncOutcomeKind.TRANSIENT_FAILURE)
         }
 
+        return try {
+            synchronized(networkLock) {
+                syncOnceLocked(context, recordHeartbeat)
+            }
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    private fun syncOnceLocked(context: Context, recordHeartbeat: Boolean): Outcome {
         var client: OkHttpClient? = null
         val config = AppConfig(context)
         return try {
@@ -575,7 +591,6 @@ object SyncRunner {
             Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
         } finally {
             closeHttpClient(client)
-            syncInProgress.set(false)
         }
     }
 

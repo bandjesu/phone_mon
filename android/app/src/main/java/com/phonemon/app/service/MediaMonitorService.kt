@@ -229,14 +229,38 @@ class MediaMonitorService : NotificationListenerService() {
         return !pm.isInteractive || km.isKeyguardLocked
     }
 
+    private fun hasActiveHotspotNotification(): Boolean {
+        return try {
+            activeNotifications?.any { sbn -> sbn != null && isSystemHotspotNotification(sbn) } == true
+        } catch (_: SecurityException) {
+            // The user revoked notification access. Skip active notification checks.
+            false
+        } catch (_: RuntimeException) {
+            // Android can reject activeNotifications while the listener disconnects.
+            false
+        }
+    }
+
     private fun checkpointNow() {
         val nowMs = System.currentTimeMillis()
+        val probe = HotspotDetector.probe(this)
+        val hotspotEnabled: Boolean
+        val hotspotSource: String
+        if (probe.enabled) {
+            hotspotEnabled = true
+            hotspotSource = probe.source
+        } else if (hasActiveHotspotNotification()) {
+            hotspotEnabled = true
+            hotspotSource = "notification"
+        } else {
+            hotspotEnabled = false
+            hotspotSource = probe.source
+        }
         val completed = synchronized(trackerLock) {
             if (!::tracker.isInitialized) emptyList() else tracker.flushOpenSessions(nowMs)
         }
         val completedHotspots = synchronized(trackerLock) {
-            val probe = HotspotDetector.probe(this)
-            val fromProbe = hotspotTracker.onStateChanged(probe.enabled, probe.source, nowMs)
+            val fromProbe = hotspotTracker.onStateChanged(hotspotEnabled, hotspotSource, nowMs)
             fromProbe + hotspotTracker.checkpoint(nowMs)
         }
         if (completed.isEmpty() && completedHotspots.isEmpty()) return

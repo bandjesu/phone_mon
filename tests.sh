@@ -72,37 +72,51 @@ if [[ "$CODE" != "401" ]]; then
   exit 1
 fi
 
+NOW_MS=$(( $(date +%s) * 1000 ))
+BASE_MS=$(( NOW_MS - 300000 ))
+PIP_START_MS=$(( BASE_MS + 60000 ))
+PIP_END_MS=$(( BASE_MS + 180000 ))
+SPOOF_MS=$(( NOW_MS + 60000 ))
+
 # Accept authenticated ingest report (200).
+REPORT_PAYLOAD=$(cat <<EOF
+{
+  "batch_id":"smoke-1",
+  "device_id":"smoke-dev",
+  "device_label":"Smoke Phone",
+  "sent_at_ms":${NOW_MS},
+  "app_sessions":[{"id":"a1","package_name":"com.whatsapp","app_label":"WhatsApp","start_ms":${BASE_MS},"end_ms":${NOW_MS},"category":"foreground"}],
+  "pip_sessions":[{"id":"p1","pip_package":"com.netflix.mediaclient","pip_app_label":"Netflix","under_package":"com.whatsapp","under_app_label":"WhatsApp","start_ms":${PIP_START_MS},"end_ms":${PIP_END_MS},"source":"accessibility"}],
+  "media_sessions":[{"id":"m1","package_name":"com.spotify.music","app_label":"Spotify","start_ms":${BASE_MS},"end_ms":${NOW_MS},"screen_state":"locked","audio_output":"earphones_bt"}]
+}
+EOF
+)
 curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
   -H 'Content-Type: application/json' \
   -H 'X-Client-Cert-CN: smoke-phone' \
-  -d '{
-    "batch_id":"smoke-1",
-    "device_id":"smoke-dev",
-    "device_label":"Smoke Phone",
-    "sent_at_ms":1700000300000,
-    "app_sessions":[{"id":"a1","package_name":"com.whatsapp","app_label":"WhatsApp","start_ms":1700000000000,"end_ms":1700000300000,"category":"foreground"}],
-    "pip_sessions":[{"id":"p1","pip_package":"com.netflix.mediaclient","pip_app_label":"Netflix","under_package":"com.whatsapp","under_app_label":"WhatsApp","start_ms":1700000060000,"end_ms":1700000180000,"source":"accessibility"}],
-    "media_sessions":[{"id":"m1","package_name":"com.spotify.music","app_label":"Spotify","start_ms":1700000000000,"end_ms":1700000300000,"screen_state":"locked","audio_output":"earphones_bt"}]
-  }' | grep -q '"accepted"'
+  -d "$REPORT_PAYLOAD" | grep -q '"accepted"'
 
 # Reject cross-device spoof from a different client certificate (403).
+SPOOF_PAYLOAD=$(cat <<EOF
+{
+  "batch_id":"smoke-spoof-1",
+  "device_id":"smoke-dev",
+  "device_label":"Spoofed Phone",
+  "sent_at_ms":${SPOOF_MS}
+}
+EOF
+)
 SPOOF_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18991/ingest/v1/report \
   -H 'Content-Type: application/json' \
   -H 'X-Client-Cert-CN: other-phone' \
-  -d '{
-    "batch_id":"smoke-spoof-1",
-    "device_id":"smoke-dev",
-    "device_label":"Spoofed Phone",
-    "sent_at_ms":1700000360000
-  }')"
+  -d "$SPOOF_PAYLOAD")"
 if [[ "$SPOOF_CODE" != "403" ]]; then
   echo "Error: Expected 403 for cross-device spoof, got $SPOOF_CODE." >&2
   exit 1
 fi
 
 # Check that dashboard timeline returns exact totals.
-curl -fsS 'http://127.0.0.1:18991/api/v1/timeline?device_id=smoke-dev&start_ms=1700000000000&end_ms=1700000300000&bucket_minutes=5' \
+curl -fsS "http://127.0.0.1:18991/api/v1/timeline?device_id=smoke-dev&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5" \
   | grep -q '"total_pip_ms":120000'
 
 # Create a profile, assign the device, and query the combined profile timeline.
@@ -112,7 +126,7 @@ curl -fsS -X POST http://127.0.0.1:18991/api/v1/profiles \
 curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/profile \
   -H 'Content-Type: application/json' \
   -d '{"device_id":"smoke-dev","profile_id":"alex"}' | grep -q '"assigned"'
-curl -fsS 'http://127.0.0.1:18991/api/v1/timeline?profile_id=alex&start_ms=1700000000000&end_ms=1700000300000&bucket_minutes=5' \
+curl -fsS "http://127.0.0.1:18991/api/v1/timeline?profile_id=alex&start_ms=${BASE_MS}&end_ms=${NOW_MS}&bucket_minutes=5" \
   | grep -q '"total_pip_ms":120000'
 
 echo "ALL TESTS PASSED."

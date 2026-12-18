@@ -2,6 +2,9 @@ package com.phonemon.app.security
 
 import com.phonemon.app.core.AppSessionRecord
 import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.MediaSessionRecord
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.KeyPairGenerator
@@ -82,5 +85,64 @@ class DatabaseIntegrityTest {
             publicKey = otherKp.public
         )
         assertTrue(wrongKey is DatabaseIntegrity.IntegrityResult.Tampered)
+    }
+
+    @Test
+    fun computeStateDigestSupportsLegacyV5ModeWithoutMediaMetadata() {
+        val mediaWithMeta = listOf(
+            MediaSessionRecord(
+                id = "m1",
+                packageName = "com.spotify.music",
+                appLabel = "Spotify",
+                startMs = 1_000L,
+                endMs = 61_000L,
+                screenState = "locked",
+                audioOutput = "earphones_bt",
+                mediaTitle = "Track One",
+                mediaArtist = "Artist A"
+            )
+        )
+        val mediaWithoutMeta = listOf(
+            mediaWithMeta[0].copy(mediaTitle = "", mediaArtist = "")
+        )
+
+        val v5DigestA = DatabaseIntegrity.computeStateDigest(
+            seq = 1L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = mediaWithMeta,
+            hotspots = emptyList(),
+            heartbeats = emptyList(),
+            includeMediaMetadata = false
+        )
+        val v5DigestB = DatabaseIntegrity.computeStateDigest(
+            seq = 1L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = mediaWithoutMeta,
+            hotspots = emptyList(),
+            heartbeats = emptyList(),
+            includeMediaMetadata = false
+        )
+        assertEquals(v5DigestA, v5DigestB)
+
+        val v6DigestWithMeta = DatabaseIntegrity.computeStateDigest(
+            seq = 1L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = mediaWithMeta,
+            hotspots = emptyList(),
+            heartbeats = emptyList()
+        )
+        val v6DigestWithoutMeta = DatabaseIntegrity.computeStateDigest(
+            seq = 1L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = mediaWithoutMeta,
+            hotspots = emptyList(),
+            heartbeats = emptyList()
+        )
+        assertNotEquals(v6DigestWithMeta, v6DigestWithoutMeta)
+        assertNotEquals(v5DigestA, v6DigestWithoutMeta)
     }
 }

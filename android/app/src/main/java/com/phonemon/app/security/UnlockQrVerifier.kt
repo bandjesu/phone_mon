@@ -40,7 +40,7 @@ object UnlockQrVerifier {
         }
         val queryIdx = trimmed.indexOf('?')
         if (queryIdx < 0 || queryIdx == trimmed.length - 1) return null
-        val params = parseQuery(trimmed.substring(queryIdx + 1))
+        val params = parseQuery(trimmed.substring(queryIdx + 1)) ?: return null
 
         val tsRaw = params["ts"]?.trim().orEmpty()
         val issuedAtMs = tsRaw.toLongOrNull() ?: return null
@@ -75,33 +75,33 @@ object UnlockQrVerifier {
         isNonceUsed: (String) -> Boolean
     ): VerifyResult {
         val parsed = parse(rawQr)
-            ?: return VerifyResult.Rejected("Scanned QR code is not a valid PhoneMon unlock code.")
+            ?: return VerifyResult.Rejected("This QR code is not a valid PhoneMon unlock code.")
 
         if (parsed.deviceId.isNotEmpty() && parsed.deviceId != expectedDeviceId.trim()) {
-            return VerifyResult.Rejected("Unlock QR code is scoped to a different device (${parsed.deviceId}).")
+            return VerifyResult.Rejected("This unlock QR code applies to a different device (${parsed.deviceId}).")
         }
 
         val ageMs = nowMs - parsed.issuedAtMs
         if (ageMs > MAX_UNLOCK_WINDOW_MS) {
-            return VerifyResult.Rejected("Unlock QR code has expired (3-minute window exceeded).")
+            return VerifyResult.Rejected("The unlock QR code expired. The 3-minute window ended.")
         }
         if (parsed.issuedAtMs - nowMs > MAX_FUTURE_SKEW_MS) {
-            return VerifyResult.Rejected("Unlock QR code timestamp is too far in the future.")
+            return VerifyResult.Rejected("The timestamp in the unlock QR code is too far in the future.")
         }
 
         if (isNonceUsed(parsed.nonce)) {
-            return VerifyResult.Rejected("Unlock QR code has already been used.")
+            return VerifyResult.Rejected("This device already used the unlock QR code.")
         }
 
         if (unlockPublicKeySpkiB64.isBlank()) {
-            return VerifyResult.Rejected("Server unlock public key is not cached yet. Tap Sync Now first.")
+            return VerifyResult.Rejected("This device does not have the server unlock key. Tap Sync Now first.")
         }
 
         val publicKey: PublicKey = try {
             val spki = RequestSigner.decodeBase64(unlockPublicKeySpkiB64)
             RequestSigner.parseEcPublicKeySpki(spki)
         } catch (_: Exception) {
-            return VerifyResult.Rejected("Stored server unlock public key is invalid.")
+            return VerifyResult.Rejected("The stored unlock key from the server is invalid.")
         }
 
         val payload = canonicalUnlockPayload(parsed.deviceId, parsed.issuedAtMs, parsed.nonce)
@@ -111,7 +111,7 @@ object UnlockQrVerifier {
             false
         }
         if (!sigOk) {
-            return VerifyResult.Rejected("Unlock QR code signature verification failed.")
+            return VerifyResult.Rejected("The signature on the unlock QR code is invalid.")
         }
 
         return VerifyResult.Valid(
@@ -121,15 +121,25 @@ object UnlockQrVerifier {
         )
     }
 
-    private fun parseQuery(query: String): Map<String, String> {
+    private fun parseQuery(query: String): Map<String, String>? {
         val out = mutableMapOf<String, String>()
         for (pair in query.split('&')) {
             if (pair.isEmpty()) continue
             val eq = pair.indexOf('=')
             val key = if (eq >= 0) pair.substring(0, eq) else pair
             val value = if (eq >= 0) pair.substring(eq + 1) else ""
-            val decKey = URLDecoder.decode(key, "UTF-8")
-            val decVal = URLDecoder.decode(value, "UTF-8")
+            val decKey = try {
+                URLDecoder.decode(key, "UTF-8")
+            } catch (_: IllegalArgumentException) {
+                // Return null when the query contains malformed percent-encoding.
+                return null
+            }
+            val decVal = try {
+                URLDecoder.decode(value, "UTF-8")
+            } catch (_: IllegalArgumentException) {
+                // Return null when the query contains malformed percent-encoding.
+                return null
+            }
             out[decKey] = decVal
         }
         return out

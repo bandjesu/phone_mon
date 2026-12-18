@@ -16,16 +16,17 @@ flowchart LR
 
 PhoneMon runs two components:
 
-1. **Android app (`android/`)**: Collects usage events, PiP window overlays, and locked media playback into a local SQLite queue. It sends JSON batches over HTTPS with a PKCS#12 client certificate.
+1. **Android app (`android/`, `com.neoautomata.phonemon.app`)**: Collects usage events, PiP window overlays, hotspot intervals, and locked media playback into local SQLite storage. It sends JSON batches over HTTPS with a PKCS#12 client certificate.
 1. **Go server (`server/`)**: Stores batches in SQLite and serves an embedded web dashboard. It separates public report ingestion (`/ingest/v1/`) from the private dashboard (`/` and `/api/v1/`).
 
-### Detection methods
+### Detection methods and local UI
 
 - **App and screen time**: Uses `UsageStatsManager.queryEvents` for millisecond intervals. The server aggregates intervals into configurable buckets (default 5 minutes).
 - **Picture-in-picture**: Uses an `AccessibilityService` with `flagRetrieveInteractiveWindows` and `canRetrieveWindowContent="true"`. Android requires `canRetrieveWindowContent="true"` so the service can read each window root `packageName`. The service inspects window bounds, `packageName`, and PiP flags without traversing child text nodes or reading screen text.
-- **Locked media**: Uses a `NotificationListenerService` with `MediaSessionManager`, `PowerManager`, `KeyguardManager`, and `AudioManager`. It records playback while the screen stays locked or unlocked, and labels audio output (`earphones_bt`, `earphones_wired`, `speaker`, or `other`).
-- **Wi-Fi hotspot**: Detects hotspot start, stop, and duration through `WIFI_AP_STATE_CHANGED` broadcasts, active tethering network interfaces (`ap0`, `wlan1`, `swlan0`, `softap0`), and system hotspot notifications.
-- **Tamper detection and liveness**: The app records a local heartbeat in SQLite on every configured report interval (default 15 minutes, range 15 to 1440 minutes). This runs even while offline. Each heartbeat records Usage Access, Notification Access, Accessibility, and Battery Optimization status, and uploads on the next allowed network connection. The server also records live check-ins on `POST /ingest/v1/report` and `GET /ingest/v1/ping` separately. The dashboard timeline marks each block as **Alive**, **Permissions OFF**, or **No Heartbeat** (offline, force-stopped, or uninstalled) alongside live check-in markers.
+- **Locked media**: Uses a `NotificationListenerService` with `MediaSessionManager`, `PowerManager`, `KeyguardManager`, and `AudioManager`. It records playback while the screen stays locked or unlocked, and labels audio output (`earphones_bt`, `earphones_wired`, `speaker`, or `other`). It also collects track title and artist metadata for the server and web dashboard.
+- **Wi-Fi hotspot**: Detects hotspot start, stop, and duration through `WIFI_AP_STATE_CHANGED` broadcasts, active tethering network interfaces (`ap0`, `ap1`, `wlan1`, `swlan*`, `softap*`, and related prefixes), and system hotspot notifications.
+- **Local 7-day Activity UI**: A bottom navigation bar separates **Activity** from **Settings**. **Activity** shows the last 7 days in 15-minute intervals, daily totals, and per-app foreground totals. It excludes media titles, media artists, tamper events, and check-in markers.
+- **Tamper detection and liveness**: The app records a local heartbeat in SQLite on every configured report interval (default 15 minutes, range 15 to 1440 minutes). This runs even while offline. Each heartbeat records Usage Access, Notification Access, Accessibility, and Battery Optimization status, and uploads on the next allowed network connection. The server records live check-ins on `POST /ingest/v1/report` and `GET /ingest/v1/ping` at server time separately. The dashboard timeline marks each block as **Alive**, **Permissions OFF**, or **No Heartbeat** (offline, force-stopped, or uninstalled) alongside live check-in markers.
 
 ## Security model
 
@@ -37,46 +38,51 @@ Place the Go server behind a reverse proxy such as Nginx or Caddy.
 1. Restrict `/` and `/api/v1/` to private LAN IP ranges.
 1. Start `phonemon-server` on `127.0.0.1:8080` with `-require-cert-header` enabled (the default).
 
-The server enforces seven core protections:
+The server enforces eight core protections:
 
 - **Fail-closed certificate header check**: `-require-cert-header` defaults to `true`. The server rejects ingest requests that omit the certificate header (`401`) or send duplicate headers (`400`).
 - **Client certificate CN normalization**: The parser extracts the `CN=` value from bare CN strings, OpenSSL slash-delimited DNs (`/CN=kid-phone-1`), and RFC 2253 comma-delimited DNs (`CN=kid-phone-1,O=Org`).
 - **Device ownership binding**: SQLite binds each `device_id` to its first `client_cert_cn`. Ingest requests (`ping`, `pair`, and `report`) for an existing `device_id` with a different `client_cert_cn` fail with HTTP `403`.
+- **Time and history bounds**: `POST /ingest/v1/report` rejects `sent_at_ms` drift beyond 5 minutes (`409`) and rejects future timestamps beyond 5 minutes (`409`). It also rejects new batches containing data older than `last_reported_point_ms` (`409`). `GET /ingest/v1/ping` logs `ping_clock_drift` when `phone_time_ms` differs from server time by more than 5 minutes.
 - **Same-origin dashboard protection**: `POST`, `DELETE`, `PUT`, and `PATCH` requests to `/api/v1/*` check `Sec-Fetch-Site` (`same-origin` or `none`) and compare `Origin` against `Host` (`403` on mismatch).
-- **JSON media type check**: `POST /ingest/v1/pair`, `/api/v1/profiles`, `/api/v1/devices/profile`, and non-empty `/api/v1/pairing/start` requests require `Content-Type: application/json` (`415` otherwise).
+- **JSON media type check**: `POST /ingest/v1/pair`, `/api/v1/profiles`, `/api/v1/devices/profile`, and non-empty `/api/v1/pairing/start` and `/api/v1/unlock/start` requests require `Content-Type: application/json` (`415` otherwise).
 - **Browser and cache headers**: All responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. All JSON responses set `Cache-Control: no-store`.
 - **Database file permissions**: `phonemon-server` sets mode `0600` on file-backed SQLite databases and their `-wal` and `-shm` sidecar files, and enables WAL mode and foreign keys.
 
-The Android app enforces four local protections:
+The Android app enforces seven local protections:
 
 - **Hardware-backed signing key**: `DeviceKeyStore` generates a non-extractable ECDSA P-256 key pair inside Android Keystore hardware (StrongBox with TEE fallback). The private key never leaves secure hardware and cannot move to another app. Pairing generates a staging key alias and replaces the active key only after the server accepts pairing.
 - **Anti-replay and tamper detection**: Each signed request carries headers (`X-PhoneMon-Device-Id`, `X-PhoneMon-Timestamp`, `X-PhoneMon-Seq`, `X-PhoneMon-Signature`) covering the method, path, device ID, timestamp, sequence number, and SHA-256 body hash. The server rejects invalid signatures (`401`), stale timestamps (`401`), and replayed sequence numbers (`409`), and logs every failure in `tamper_events`.
-- **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects. When you import a custom server CA PEM, `MtlsSslContextBuilder` adds it alongside system root CAs.
+- **Settings lock and unlock QR**: After pairing, `MainActivity` locks Settings against local changes. To unlock Settings for 10 minutes, scan a 3-minute single-use ECDSA P-256 unlock QR code (`POST /api/v1/unlock/start`). `UnlockQrVerifier` rejects expired codes, mismatched `device_id` values, invalid signatures, and reused nonces.
+- **SQLite integrity seal and clock checks**: `LocalDatabase` seals unsynced rows on every write with a monotonic sequence, SHA-256 digest, and Android Keystore ECDSA P-256 signature. `ClockJumpDetector` flags wall-clock jumps beyond 5 minutes against `elapsedRealtime`. `SyncRunner` verifies the seal before upload and sends detected mismatches, rollbacks, or clock jumps in `integrity_alerts` for server logging in `tamper_events`.
+- **Persistent config storage**: `AppConfig` commits critical settings synchronously to `SharedPreferences` (`commit()`) and mirrors them to an fsynced atomic JSON file (`PersistentConfigStore`) in app-private storage.
+- **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects. When you import a custom server CA PEM, `MtlsSslContextBuilder` adds it to system root CAs and does not pin it exclusively.
 - **Private key storage and backup exclusion**: `ClientCertStore` writes the `.p12` bundle and optional custom CA PEM file to app-private storage. It encrypts the `.p12` password with an Android Keystore AES-256-GCM key. `AndroidManifest.xml` sets `android:allowBackup="false"`, and `data_extraction_rules.xml` excludes all app domains from cloud backups and device transfers.
 
 ## HTTP routes
 
-With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves eleven routes:
+With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves twelve routes (unsupported HTTP methods return `405`):
 
-| Route                                  | Exposure            | Behavior                                                                                                                                                          |
-| -------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /ingest/v1/ping`                  | Public (mTLS proxy) | Checks client cert header, `device_id` ownership (`403` on mismatch), and optional signature (`401`). Records check-ins and returns `200` with `paired_verified`. |
-| `POST /ingest/v1/pair`                 | Public (mTLS proxy) | Requires `Content-Type: application/json` (`415`). Consumes one-time token and binds a device ECDSA P-256 key (`200`, `401`, `403`, `409`).                       |
-| `POST /ingest/v1/report`               | Public (mTLS proxy) | Checks device signature and monotonic sequence, then stores one JSON batch (max 4 MiB). Returns `200`, `400`, `401`, `403`, `409`, or `413`.                      |
-| `GET /api/v1/devices`                  | Private LAN         | Lists registered devices, pairing status, `profile_id`, and latest heartbeat sorted by `last_seen_ms`.                                                            |
-| `POST /api/v1/devices/profile`         | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Assigns `device_id` to `profile_id`, or unassigns when empty.                            |
-| `DELETE /api/v1/devices/pairing`       | Private LAN         | Checks same-origin (`403`). Deletes the stored hardware key for `device_id` so the operator can re-pair the device.                                               |
-| `POST /api/v1/pairing/start`           | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 10-minute one-time pairing token.                        |
-| `GET /api/v1/tamper`                   | Private LAN         | Lists up to 50 recent rejected signature, replay, and unauthorized pairing or check-in alerts.                                                                    |
-| `GET / POST / DELETE /api/v1/profiles` | Private LAN         | Lists, saves (`403` cross-origin, `415` media type), or deletes (`403` cross-origin) child profiles. Deleting unassigns devices and keeps telemetry.              |
-| `GET /api/v1/timeline`                 | Private LAN         | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`).                                  |
-| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with per-device, per-profile, pairing, and tamper views.                                                                 |
+| Route                                  | Exposure            | Behavior                                                                                                                                                                                       |
+| -------------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /ingest/v1/ping`                  | Public (mTLS proxy) | Checks cert header (`400`, `401`), ownership (`403`), and optional signature or replay (`401`, `409`). Records check-in at server time, flags `phone_time_ms` > 5-minute drift, returns `200`. |
+| `POST /ingest/v1/pair`                 | Public (mTLS proxy) | Requires `Content-Type: application/json` (`415`). Consumes 10-minute one-time token and binds an ECDSA P-256 key (`200`, `400`, `401`, `403`, `409`, `413`).                                  |
+| `POST /ingest/v1/report`               | Public (mTLS proxy) | Checks signature, 5-minute clock drift, future data, and `last_reported_point_ms`. Stores JSON batch up to 4 MiB and logs `integrity_alerts` (`200`, `400`, `401`, `403`, `409`, `413`).       |
+| `GET /api/v1/devices`                  | Private LAN         | Lists registered devices, pairing status, `profile_id`, and latest heartbeat sorted by `last_seen_ms` (`200`).                                                                                 |
+| `POST /api/v1/devices/profile`         | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Assigns `device_id` to `profile_id`, or unassigns when empty (`200`, `400`, `404`, `413`).                            |
+| `DELETE /api/v1/devices/pairing`       | Private LAN         | Checks same-origin (`403`). Deletes the stored hardware key for `device_id` so the operator can re-pair the device (`200`, `400`, `404`).                                                      |
+| `POST /api/v1/pairing/start`           | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 10-minute one-time pairing token (`200`, `400`, `413`).                               |
+| `POST /api/v1/unlock/start`            | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 3-minute single-use signed settings-unlock QR code (`200`, `400`, `413`).             |
+| `GET /api/v1/tamper`                   | Private LAN         | Lists up to 50 recent rejected signature, replay, clock-drift, integrity-alert, and unauthorized access alerts (`200`).                                                                        |
+| `GET / POST / DELETE /api/v1/profiles` | Private LAN         | Lists, saves (`403`, `415`), or deletes (`403`, `404`) child profiles (`200`, `400`, `413`). Deleting unassigns devices and keeps telemetry.                                                   |
+| `GET /api/v1/timeline`                 | Private LAN         | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`) (`200`, `400`, `404`).                                         |
+| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with per-device, per-profile, pairing, unlock QR, and tamper views.                                                                                   |
 
 ## Build and install the server
 
 Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`).
 
-Server containerization, reverse proxy routing, and mTLS deployment are managed in the [neoautomata/podman](https://github.com/neoautomata/podman) repository (`stacks/pm`).
+The [neoautomata/podman](https://github.com/neoautomata/podman) repository (`stacks/pm`) manages server containerization, reverse proxy routing, and mTLS deployment.
 
 To build and install the binary locally for development or manual testing:
 
@@ -121,7 +127,7 @@ CLI flags override environment variables.
 ## Build and sideload the Android app
 
 Prerequisites: JDK 17 and Android SDK (API 35).
-The app targets API 35 with minimum SDK 26.
+The app uses `applicationId` `com.neoautomata.phonemon.app` and targets API 35 with minimum SDK 26.
 
 1. Build the debug APK:
 
@@ -144,16 +150,12 @@ The app targets API 35 with minimum SDK 26.
    1. Tap the three-dot menu in the top-right corner.
    1. Tap **Allow restricted settings** and authenticate.
 
-1. Open PhoneMon and tap each permission button:
+1. Open PhoneMon (**Settings** tab) and tap each permission button:
 
    1. Tap **1. Grant Usage Access** and enable access.
    1. Tap **2. Grant Notification Access** and enable access.
    1. Tap **3. Enable Accessibility Service** and enable **PhoneMon PiP Detector**.
    1. Tap **4. Ignore Battery Optimization** and allow unrestricted usage.
-
-1. Enter your HTTPS ingest URL (for example `https://mon.example.com/ingest/v1`), Device ID, Device label, and Report interval in minutes (15 to 1440, default 15).
-
-1. Tap **Save Settings**.
 
 1. Enter the `.p12` password, tap **Import Client Certificate (.p12)**, and select `kid-phone-1.p12`.
 
@@ -161,13 +163,26 @@ The app targets API 35 with minimum SDK 26.
 
 1. Delete `kid-phone-1.p12` from the Downloads folder after import.
 
-1. On the LAN dashboard, open **Device Pairing and Security Alerts** and click **Generate One-Time Pairing Token**.
+1. On the LAN dashboard, open **Device Pairing (QR Code) and Security Alerts**.
 
-1. Enter that token in PhoneMon and tap **Pair Device (Hardware Key)**.
+   1. Enter **Public Ingest URL (encoded in QR)**.
+   1. Optionally enter **Optional Device ID** and **Optional Device Name**.
+   1. Set **Report Interval (min)** (15 to 1440, default 15) and **Wi-Fi / unmetered only**.
+   1. Click **Generate Pairing QR**.
+
+1. In PhoneMon, tap **Scan Pairing QR Code** to import those settings and pair automatically.
+
+1. If you cannot scan the QR code, pair manually:
+
+   1. Enter **HTTPS Ingest URL**, **Device ID**, **Device Label**, report interval, and **Upload on unmetered networks only**.
+   1. Tap **Save Settings**.
+   1. Paste the manual token and tap **Pair Device with Token**.
 
 1. Tap **Test mTLS Connection** to check the client certificate and paired signature.
 
 1. Tap **Sync Now** to send the first signed report.
+
+1. After pairing, scan a 3-minute **Unlock QR** (**Scan Unlock QR Code (3-min window)**) to edit settings.
 
 ## Device reliability instructions
 

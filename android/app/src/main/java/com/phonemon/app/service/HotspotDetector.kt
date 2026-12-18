@@ -36,10 +36,10 @@ object HotspotDetector {
             val method = wm.javaClass.getMethod("isWifiApEnabled")
             (method.invoke(wm) as? Boolean) == true
         } catch (_: ReflectiveOperationException) {
-            // Fall back to NetworkInterface detection when hidden reflection is blocked.
+            // Use NetworkInterface detection when Android blocks reflection.
             false
         } catch (_: SecurityException) {
-            // Fall back to NetworkInterface detection when permission is denied.
+            // Use NetworkInterface detection when Android denies permission.
             false
         }
     }
@@ -61,7 +61,7 @@ object HotspotDetector {
             }
             false
         } catch (_: Exception) {
-            // NetworkInterface enumeration can fail transiently during interface teardown.
+            // NetworkInterface enumeration can fail transiently when the OS removes an interface.
             false
         }
     }

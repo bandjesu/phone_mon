@@ -454,4 +454,49 @@ class UsageEventParserTest {
         )
         assertTrue(nextSync.sessions.isEmpty())
     }
+
+    @Test
+    fun nonInteractiveSyncIgnoresTrailingUnrecognizedBackgroundEvents() {
+        val standbyBucketChanged = 11
+
+        // 1. Carry-over with only an unrecognized background event clears state without emitting.
+        val openWindow = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 1_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main")
+            ),
+            windowEndMs = base + 60_000L,
+            previousStateJson = null,
+            isScreenInteractive = true
+        )
+        val bgOnlySync = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base + 600_000L, "com.android.systemui", standbyBucketChanged)
+            ),
+            windowEndMs = base + 900_000L,
+            previousStateJson = openWindow.nextStateJson,
+            isScreenInteractive = false
+        )
+        assertTrue(bgOnlySync.sessions.isEmpty())
+
+        // 2. Interactive event followed by a later background event closes at the interactive event.
+        val mixedSync = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 5_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+                UsageEventParser.RawUsageEvent(base + 30_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Chat"),
+                UsageEventParser.RawUsageEvent(base + 600_000L, "com.whatsapp", standbyBucketChanged)
+            ),
+            windowEndMs = base + 900_000L,
+            previousStateJson = null,
+            isScreenInteractive = false
+        )
+        val app = mixedSync.sessions.first { it.packageName == "com.whatsapp" }
+        assertEquals(base + 5_000L, app.startMs)
+        assertEquals(base + 30_000L, app.endMs)
+
+        val screen = mixedSync.sessions.first { it.category == "screen_on" }
+        assertEquals(base, screen.startMs)
+        assertEquals(base + 30_000L, screen.endMs)
+    }
 }

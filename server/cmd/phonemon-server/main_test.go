@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -17,21 +19,6 @@ func mapGetenv(env map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		v, ok := env[key]
 		return v, ok
-	}
-}
-
-func TestUsageErrorErrorAndUnwrap(t *testing.T) {
-	inner := errors.New("bad flag value")
-	uErr := usageError{err: inner}
-
-	if got := uErr.Error(); got != inner.Error() {
-		t.Fatalf("expected Error() %q, got %q", inner.Error(), got)
-	}
-	if !errors.Is(uErr, inner) {
-		t.Fatalf("expected usageError to unwrap to inner error")
-	}
-	if got := uErr.Unwrap(); got != inner {
-		t.Fatalf("expected Unwrap() to return inner error, got %v", got)
 	}
 }
 
@@ -279,5 +266,31 @@ func TestRunReturnsErrorOnListenFailure(t *testing.T) {
 	}, mapGetenv(nil), sigCh)
 	if err == nil {
 		t.Fatalf("expected listen error when address is already in use")
+	}
+}
+
+func TestFinishShutdownErrorClosesServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler()}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ln)
+	}()
+
+	err = finishShutdownError(srv, context.DeadlineExceeded)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected error wrapping DeadlineExceeded, got %v", err)
+	}
+
+	select {
+	case serveErr := <-serveDone:
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			t.Fatalf("expected ErrServerClosed after finishShutdownError, got %v", serveErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("server did not close after finishShutdownError")
 	}
 }

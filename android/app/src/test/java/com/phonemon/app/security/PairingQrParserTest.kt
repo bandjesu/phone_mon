@@ -46,4 +46,17 @@ class PairingQrParserTest {
         assertNull(PairingQrParser.parse("phonemon://pair?device_id=kid-pixel"))
         assertNull(PairingQrParser.parse("https://example.com/not-a-token"))
     }
+
+    @Test
+    fun rejectsMalformedPercentEncodingWithoutCrashing() {
+        val malformedPayloads = listOf(
+            "phonemon://pair?token=tok%ZZ123",
+            "phonemon://pair?token=tok123&label=Alex%",
+            "phonemon://pair?bad%ZZkey=1&token=tok123",
+            "phonemon://pair?trailing%=1&token=tok123"
+        )
+        for (raw in malformedPayloads) {
+            assertNull(PairingQrParser.parse(raw))
+        }
+    }
 }

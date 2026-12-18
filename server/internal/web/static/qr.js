@@ -96,7 +96,7 @@
   }
 
   function chooseVersion(byteLen) {
-    for (let v = 1; v <= 10; v++) {
+    for (let v = 1; v < VERSION_TABLE.length; v++) {
       const t = VERSION_TABLE[v];
       const dataCap = t[2] * t[3] + t[4] * t[5];
       const countBits = v <= 9 ? 8 : 16;

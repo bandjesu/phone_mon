@@ -48,14 +48,27 @@ check_bin_path() {
   fi
 }
 
-if [[ -L "$INSTALL_DIR" ]]; then
-  echo "Error: Install directory must not be a symlink: $INSTALL_DIR." >&2
-  exit 1
-fi
-if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
-  echo "Error: Install path exists and is not a directory: $INSTALL_DIR." >&2
-  exit 1
-fi
+check_dir_ancestors() {
+  local cur="$1"
+  local parent=""
+  while true; do
+    if [[ -L "$cur" ]]; then
+      echo "Error: Install path component must not be a symlink: $cur." >&2
+      exit 1
+    fi
+    if [[ -e "$cur" && ! -d "$cur" ]]; then
+      echo "Error: Install path component is not a directory: $cur." >&2
+      exit 1
+    fi
+    parent="$(dirname -- "$cur")"
+    if [[ "$parent" == "$cur" ]]; then
+      break
+    fi
+    cur="$parent"
+  done
+}
+
+check_dir_ancestors "$INSTALL_DIR"
 check_bin_path "$BIN_PATH"
 
 echo "Running Go tests..."

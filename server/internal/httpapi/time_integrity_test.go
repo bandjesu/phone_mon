@@ -216,3 +216,71 @@ func TestSeparatePingsAndReportTimeIntegrity(t *testing.T) {
 		t.Fatalf("expected media_title and media_artist in timeline response, got: %s", tlRec.Body.String())
 	}
 }
+
+func TestUnauthenticatedReportDoesNotLogClockDriftOrFutureData(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	postUnsigned := func(batch model.ReportBatch) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			t.Fatalf("marshal report: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", "unauth-cn")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Drifted sent_at_ms without a valid device signature must return 401 before clock-drift auditing.
+	driftRec := postUnsigned(model.ReportBatch{
+		BatchID:  "b-unauth-drift",
+		DeviceID: "kid-unauth",
+		SentAtMs: nowMs - 10*60*1000,
+	})
+	if driftRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned drifted report, got %d: %s", driftRec.Code, driftRec.Body.String())
+	}
+
+	// Future session timestamp without a valid device signature must return 401 before future-data auditing.
+	futureRec := postUnsigned(model.ReportBatch{
+		BatchID:  "b-unauth-future",
+		DeviceID: "kid-unauth",
+		SentAtMs: nowMs,
+		AppSessions: []model.AppSession{
+			{
+				ID:          "a-fut",
+				PackageName: "com.whatsapp",
+				AppLabel:    "WhatsApp",
+				StartMs:     nowMs + 10*60*1000,
+				EndMs:       nowMs + 12*60*1000,
+				Category:    "foreground",
+			},
+		},
+	})
+	if futureRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned future report, got %d: %s", futureRec.Code, futureRec.Body.String())
+	}
+
+	events, err := store.ListTamperEvents(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("list tamper events: %v", err)
+	}
+	for _, ev := range events {
+		if ev.EventType == "report_clock_drift" || ev.EventType == "report_future_data" {
+			t.Fatalf("unauthenticated report must not log %q tamper event: %+v", ev.EventType, events)
+		}
+	}
+}

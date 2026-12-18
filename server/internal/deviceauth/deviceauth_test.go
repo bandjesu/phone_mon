@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"testing"
 )
 
@@ -179,5 +180,128 @@ func TestVerifySignatureEdgeCases(t *testing.T) {
 	largePayload[len(largePayload)-1] = 'b'
 	if VerifySignature(&priv.PublicKey, largePayload, largeSig) {
 		t.Fatalf("expected mutated large payload to fail verification")
+	}
+}
+
+func TestGenerateAndParseECDSAP256KeyPair(t *testing.T) {
+	privDER1, pubDER1, err := GenerateECDSAP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateECDSAP256KeyPair first: %v", err)
+	}
+	privDER2, pubDER2, err := GenerateECDSAP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateECDSAP256KeyPair second: %v", err)
+	}
+	if bytes.Equal(privDER1, privDER2) || bytes.Equal(pubDER1, pubDER2) {
+		t.Fatalf("expected distinct key pairs")
+	}
+
+	priv, err := ParseECDSAP256PrivateKey(privDER1)
+	if err != nil {
+		t.Fatalf("ParseECDSAP256PrivateKey: %v", err)
+	}
+	pub, err := ParseECDSAP256PublicKey(pubDER1)
+	if err != nil {
+		t.Fatalf("ParseECDSAP256PublicKey: %v", err)
+	}
+	if !priv.PublicKey.Equal(pub) {
+		t.Fatalf("parsed private key does not match parsed public key")
+	}
+}
+
+func TestParseECDSAP256PrivateKeyRejectsInvalidKeys(t *testing.T) {
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-384 key: %v", err)
+	}
+	p384DER, err := x509.MarshalPKCS8PrivateKey(p384)
+	if err != nil {
+		t.Fatalf("marshal P-384 PKCS#8: %v", err)
+	}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	rsaDER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal RSA PKCS#8: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		der  []byte
+	}{
+		{name: "nil input", der: nil},
+		{name: "empty input", der: []byte{}},
+		{name: "malformed DER", der: []byte("not-a-pkcs8-key")},
+		{name: "RSA key", der: rsaDER},
+		{name: "P-384 key", der: p384DER},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseECDSAP256PrivateKey(tc.der); err == nil {
+				t.Fatalf("ParseECDSAP256PrivateKey(%s) = nil error, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestGenerateUnlockNonce(t *testing.T) {
+	n1, err := GenerateUnlockNonce()
+	if err != nil {
+		t.Fatalf("GenerateUnlockNonce first: %v", err)
+	}
+	n2, err := GenerateUnlockNonce()
+	if err != nil {
+		t.Fatalf("GenerateUnlockNonce second: %v", err)
+	}
+	if n1 == n2 {
+		t.Fatalf("expected distinct nonces, got %q", n1)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(n1)
+	if err != nil {
+		t.Fatalf("decode base64url nonce: %v", err)
+	}
+	if len(raw) != 16 {
+		t.Fatalf("decoded nonce length = %d, want 16", len(raw))
+	}
+}
+
+func TestCanonicalUnlockPayloadAndSignPayload(t *testing.T) {
+	got := CanonicalUnlockPayload("  kid-pixel \n", 1700000000456, " nonce-abc \t")
+	want := []byte("unlock-v1\nkid-pixel\n1700000000456\nnonce-abc")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("CanonicalUnlockPayload = %q, want %q", got, want)
+	}
+
+	if _, err := SignPayload(nil, got); err == nil {
+		t.Fatalf("SignPayload(nil) = nil error, want error")
+	}
+
+	privDER, pubDER, err := GenerateECDSAP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateECDSAP256KeyPair: %v", err)
+	}
+	priv, err := ParseECDSAP256PrivateKey(privDER)
+	if err != nil {
+		t.Fatalf("ParseECDSAP256PrivateKey: %v", err)
+	}
+	pub, err := ParseECDSAP256PublicKey(pubDER)
+	if err != nil {
+		t.Fatalf("ParseECDSAP256PublicKey: %v", err)
+	}
+
+	sig, err := SignPayload(priv, got)
+	if err != nil {
+		t.Fatalf("SignPayload: %v", err)
+	}
+	if !VerifySignature(pub, got, sig) {
+		t.Fatalf("VerifySignature failed for SignPayload output")
+	}
+	tampered := CanonicalUnlockPayload("kid-pixel", 1700000000457, "nonce-abc")
+	if VerifySignature(pub, tampered, sig) {
+		t.Fatalf("VerifySignature accepted tampered unlock payload")
 	}
 }

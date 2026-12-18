@@ -3,6 +3,7 @@ package com.phonemon.app.storage
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -17,7 +18,8 @@ import java.util.UUID
 class AppConfig(context: Context) {
     private val appContext = context.applicationContext ?: context
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val persistentStore = PersistentConfigStore(File(appContext.filesDir, PERSISTENT_FILE_NAME))
+    private val persistentFile = File(appContext.filesDir, PERSISTENT_FILE_NAME)
+    private val persistentStore = PersistentConfigStore(persistentFile)
 
     init {
         restoreFromPersistentMirrorIfNeeded()
@@ -111,7 +113,7 @@ class AppConfig(context: Context) {
         set(value) {
             synchronized(configLock) {
                 commitOrThrow(prefs.edit().putBoolean(KEY_IS_PAIRED, value))
-                mirrorToDiskLocked()
+                mirrorToDiskLocked(requireMirrorSync = !value)
             }
         }
 
@@ -267,13 +269,15 @@ class AppConfig(context: Context) {
 
     fun isUnlockNonceUsed(nonce: String): Boolean {
         synchronized(configLock) {
-            return loadUsedUnlockNoncesLocked().containsKey(nonce)
+            val nonces = loadUsedUnlockNoncesLocked() ?: return true
+            return nonces.containsKey(nonce)
         }
     }
 
     fun recordUsedUnlockNonce(nonce: String, issuedAtMs: Long, nowMs: Long) {
         synchronized(configLock) {
-            val nonces = loadUsedUnlockNoncesLocked().toMutableMap()
+            val nonces = loadUsedUnlockNoncesLocked()?.toMutableMap()
+                ?: throw IOException("Stored unlock nonce map is corrupt.")
             // Prune nonces older than 15 minutes (well past the 3-minute unlock window).
             val cutoff = nowMs - UNLOCK_NONCE_RETENTION_MS
             val iter = nonces.entries.iterator()
@@ -376,7 +380,7 @@ class AppConfig(context: Context) {
                 editor.putString(KEY_DB_INTEGRITY_DIGEST, disk.dbIntegrityDigest)
             }
             if (disk.usedUnlockNonces.isNotEmpty()) {
-                val merged = loadUsedUnlockNoncesLocked().toMutableMap()
+                val merged = (loadUsedUnlockNoncesLocked() ?: emptyMap()).toMutableMap()
                 for ((k, v) in disk.usedUnlockNonces) {
                     merged[k] = v
                 }
@@ -384,11 +388,16 @@ class AppConfig(context: Context) {
                 for ((k, v) in merged) obj.put(k, v)
                 editor.putString(KEY_USED_UNLOCK_NONCES, obj.toString())
             }
-            editor.commit()
+            if (!editor.commit()) {
+                Log.w(TAG, "Cannot commit restored configuration to SharedPreferences.")
+            }
         }
     }
 
-    private fun mirrorToDiskLocked() {
+    private fun mirrorToDiskLocked(requireMirrorSync: Boolean = false) {
+        val nonces = loadUsedUnlockNoncesLocked()
+            ?: persistentStore.load()?.usedUnlockNonces
+            ?: emptyMap()
         val snap = PersistentConfigStore.Snapshot(
             ingestBaseUrl = prefs.getString(KEY_INGEST_URL, "") ?: "",
             deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
@@ -405,12 +414,20 @@ class AppConfig(context: Context) {
             unlockPublicKeySpkiB64 = prefs.getString(KEY_UNLOCK_PUB_SPKI_B64, "") ?: "",
             dbIntegritySeq = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L),
             dbIntegrityDigest = prefs.getString(KEY_DB_INTEGRITY_DIGEST, "") ?: "",
-            usedUnlockNonces = loadUsedUnlockNoncesLocked()
+            usedUnlockNonces = nonces
         )
         try {
             persistentStore.save(snap)
-        } catch (_: IOException) {
-            // SharedPreferences commit already succeeded; keep running if the secondary mirror fails.
+        } catch (e: IOException) {
+            if (requireMirrorSync) {
+                // Delete the stale mirror file so a failed mirror write cannot restore pairing state.
+                if (persistentFile.exists() && !persistentFile.delete()) {
+                    throw IOException("Cannot update or delete stale persistent config mirror.", e)
+                }
+                throw e
+            }
+            // SharedPreferences commit already succeeded. Keep running if the secondary mirror fails.
+            Log.w(TAG, "Cannot write persistent config mirror.", e)
         }
     }
 
@@ -424,12 +441,14 @@ class AppConfig(context: Context) {
                 if (item.isNotEmpty()) out.add(item)
             }
             out
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Return an empty list when stored alert JSON is corrupt so sync can continue.
+            Log.w(TAG, "Cannot parse pending integrity alerts JSON.", e)
             emptyList()
         }
     }
 
-    private fun loadUsedUnlockNoncesLocked(): Map<String, Long> {
+    private fun loadUsedUnlockNoncesLocked(): Map<String, Long>? {
         val raw = prefs.getString(KEY_USED_UNLOCK_NONCES, null) ?: return emptyMap()
         return try {
             val obj = JSONObject(raw)
@@ -441,8 +460,10 @@ class AppConfig(context: Context) {
                 if (k.isNotBlank() && v > 0L) out[k] = v
             }
             out
-        } catch (_: Exception) {
-            emptyMap()
+        } catch (e: Exception) {
+            // Return null on corrupt nonce JSON so callers fail closed instead of accepting replays.
+            Log.w(TAG, "Cannot parse used unlock nonces JSON.", e)
+            null
         }
     }
 
@@ -454,6 +475,7 @@ class AppConfig(context: Context) {
 
     companion object {
         const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
+        private const val TAG = "AppConfig"
         private val configLock = Any()
         private const val PREFS_NAME = "phonemon_config"
         private const val PERSISTENT_FILE_NAME = "phonemon_persistent_config.json"

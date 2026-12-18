@@ -95,28 +95,35 @@ object UsageEventParser {
             emitSession(result, SCREEN_PACKAGE, "Screen", startMs, endMs, "screen_on")
         }
 
+        var lastInteractiveEventTs: Long? = null
+
         for (ev in sorted) {
             when (ev.eventType) {
                 EVENT_DEVICE_STARTUP -> {
                     // Discard open carry-over state without emitting across an unknown power-off gap.
                     activeApps.clear()
                     screenStartMs = null
+                    lastInteractiveEventTs = null
                 }
                 EVENT_SCREEN_INTERACTIVE -> {
+                    lastInteractiveEventTs = ev.timestampMs
                     val currentScreen = screenStartMs
                     if (currentScreen == null || ev.timestampMs < currentScreen) {
                         screenStartMs = ev.timestampMs
                     }
                 }
                 EVENT_SCREEN_NON_INTERACTIVE, EVENT_DEVICE_SHUTDOWN -> {
+                    lastInteractiveEventTs = ev.timestampMs
                     closeAllApps(ev.timestampMs)
                     closeScreen(ev.timestampMs)
                 }
                 EVENT_KEYGUARD_SHOWN -> {
+                    lastInteractiveEventTs = ev.timestampMs
                     closeAllApps(ev.timestampMs)
                     closeScreen(ev.timestampMs)
                 }
                 EVENT_ACTIVITY_RESUMED -> {
+                    lastInteractiveEventTs = ev.timestampMs
                     if (ev.packageName.isNotBlank()) {
                         val state = activeApps.getOrPut(ev.packageName) {
                             ActiveAppState(startMs = ev.timestampMs)
@@ -137,6 +144,7 @@ object UsageEventParser {
                     }
                 }
                 EVENT_ACTIVITY_PAUSED, EVENT_ACTIVITY_STOPPED -> {
+                    lastInteractiveEventTs = ev.timestampMs
                     if (ev.packageName.isNotBlank()) {
                         val state = activeApps[ev.packageName]
                         if (state != null) {
@@ -163,12 +171,12 @@ object UsageEventParser {
 
         if (windowEndMs > 0) {
             if (!isScreenInteractive) {
-                // Screen is off or locked at sync time: close open intervals at the last observed event
-                // instead of carrying them forward across locked/idle windows.
-                val lastEventTs = sorted.lastOrNull()?.timestampMs
-                if (lastEventTs != null) {
-                    closeAllApps(lastEventTs)
-                    closeScreen(lastEventTs)
+                // Close open intervals at the last interactive event when the screen is off or locked.
+                // Do not extend them across idle windows.
+                val closeTs = lastInteractiveEventTs
+                if (closeTs != null) {
+                    closeAllApps(closeTs)
+                    closeScreen(closeTs)
                 } else {
                     activeApps.clear()
                     screenStartMs = null

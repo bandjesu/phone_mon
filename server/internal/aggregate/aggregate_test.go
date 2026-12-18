@@ -368,3 +368,122 @@ func TestAttachHealthClassifiesAliveDegradedMissingAndCheckins(t *testing.T) {
 			summary.AliveBuckets, summary.DegradedBuckets, summary.MissingBuckets)
 	}
 }
+
+func TestAttachHotspot(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	// Nil summary must not panic.
+	AttachHotspot(nil, []model.HotspotSession{{ID: "h1", StartMs: base, EndMs: base + minMs, Source: "wifi_ap"}})
+
+	// Nil HotspotSessions slice is normalized to an empty slice when sessions are empty or buckets are empty.
+	emptyBuckets := TimelineSummary{WindowStartMs: base, WindowEndMs: base + 10*minMs, BucketMinutes: 5}
+	AttachHotspot(&emptyBuckets, []model.HotspotSession{{ID: "h1", StartMs: base, EndMs: base + minMs, Source: "wifi_ap"}})
+	if emptyBuckets.HotspotSessions == nil || len(emptyBuckets.HotspotSessions) != 0 || emptyBuckets.TotalHotspotMs != 0 {
+		t.Fatalf("expected empty hotspot result for empty buckets, got %+v", emptyBuckets)
+	}
+
+	// Non-positive BucketMinutes falls back to 5 minutes.
+	fallbackSummary := BuildTimeline(base, base+10*minMs, 5, nil, nil, nil)
+	fallbackSummary.BucketMinutes = 0
+	AttachHotspot(&fallbackSummary, []model.HotspotSession{
+		{ID: "fb", StartMs: base + 3*minMs, EndMs: base + 7*minMs, Source: "wifi_ap"},
+	})
+	if fallbackSummary.TotalHotspotMs != 4*minMs || fallbackSummary.Buckets[0].HotspotMs != 2*minMs || fallbackSummary.Buckets[1].HotspotMs != 2*minMs {
+		t.Fatalf("unexpected fallback bucket hotspot distribution: total=%d buckets=%+v", fallbackSummary.TotalHotspotMs, fallbackSummary.Buckets)
+	}
+
+	cases := []struct {
+		name           string
+		sessions       []model.HotspotSession
+		wantTotalMs    int64
+		wantBucketMs   []int64
+		wantSessionLen int
+	}{
+		{
+			name:           "empty sessions",
+			sessions:       nil,
+			wantTotalMs:    0,
+			wantBucketMs:   []int64{0, 0, 0},
+			wantSessionLen: 0,
+		},
+		{
+			name: "zero width and inverted sessions",
+			sessions: []model.HotspotSession{
+				{ID: "z1", StartMs: base + 2*minMs, EndMs: base + 2*minMs, Source: "wifi_ap"},
+				{ID: "z2", StartMs: base + 5*minMs, EndMs: base + 3*minMs, Source: "wifi_ap"},
+			},
+			wantTotalMs:    0,
+			wantBucketMs:   []int64{0, 0, 0},
+			wantSessionLen: 0,
+		},
+		{
+			name: "outside window",
+			sessions: []model.HotspotSession{
+				{ID: "before", StartMs: base - 5*minMs, EndMs: base, Source: "wifi_ap"},
+				{ID: "after", StartMs: base + 15*minMs, EndMs: base + 20*minMs, Source: "wifi_ap"},
+			},
+			wantTotalMs:    0,
+			wantBucketMs:   []int64{0, 0, 0},
+			wantSessionLen: 0,
+		},
+		{
+			name: "clipped at start and end",
+			sessions: []model.HotspotSession{
+				{ID: "clip-start", StartMs: base - 4*minMs, EndMs: base + 2*minMs, Source: "wifi_ap"},
+				{ID: "clip-end", StartMs: base + 12*minMs, EndMs: base + 20*minMs, Source: "tethering"},
+			},
+			wantTotalMs:    5 * minMs,
+			wantBucketMs:   []int64{2 * minMs, 0, 3 * minMs},
+			wantSessionLen: 2,
+		},
+		{
+			name: "overlapping sessions merged across buckets",
+			sessions: []model.HotspotSession{
+				{ID: "o1", StartMs: base + 2*minMs, EndMs: base + 8*minMs, Source: "wifi_ap"},
+				{ID: "o2", StartMs: base + 6*minMs, EndMs: base + 12*minMs, Source: "tethering"},
+			},
+			wantTotalMs:    10 * minMs,
+			wantBucketMs:   []int64{3 * minMs, 5 * minMs, 2 * minMs},
+			wantSessionLen: 2,
+		},
+		{
+			name: "spans entire window",
+			sessions: []model.HotspotSession{
+				{ID: "full", StartMs: base - minMs, EndMs: base + 20*minMs, Source: "wifi_ap"},
+			},
+			wantTotalMs:    15 * minMs,
+			wantBucketMs:   []int64{5 * minMs, 5 * minMs, 5 * minMs},
+			wantSessionLen: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			summary := BuildTimeline(base, base+15*minMs, 5, nil, nil, nil)
+			AttachHotspot(&summary, tc.sessions)
+
+			if summary.TotalHotspotMs != tc.wantTotalMs {
+				t.Fatalf("TotalHotspotMs = %d, want %d", summary.TotalHotspotMs, tc.wantTotalMs)
+			}
+			if len(summary.HotspotSessions) != tc.wantSessionLen {
+				t.Fatalf("len(HotspotSessions) = %d, want %d", len(summary.HotspotSessions), tc.wantSessionLen)
+			}
+			for _, hs := range summary.HotspotSessions {
+				if hs.StartMs < base || hs.EndMs > base+15*minMs || hs.EndMs <= hs.StartMs {
+					t.Fatalf("clipped session out of bounds: %+v", hs)
+				}
+			}
+			var bucketSum int64
+			for i, want := range tc.wantBucketMs {
+				if summary.Buckets[i].HotspotMs != want {
+					t.Fatalf("Buckets[%d].HotspotMs = %d, want %d", i, summary.Buckets[i].HotspotMs, want)
+				}
+				bucketSum += summary.Buckets[i].HotspotMs
+			}
+			if bucketSum != summary.TotalHotspotMs {
+				t.Fatalf("bucket sum = %d, want TotalHotspotMs %d", bucketSum, summary.TotalHotspotMs)
+			}
+		})
+	}
+}

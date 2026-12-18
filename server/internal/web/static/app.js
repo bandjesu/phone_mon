@@ -338,8 +338,8 @@ function renderPairingAndTamper() {
       if (d.paired) {
         const unlockBtn = document.createElement('button');
         unlockBtn.type = 'button';
+        unlockBtn.className = 'btn-inline-gap';
         unlockBtn.textContent = 'Unlock QR';
-        unlockBtn.style.marginRight = '6px';
         unlockBtn.addEventListener('click', () => generateUnlockQr(d.device_id));
         tdAct.appendChild(unlockBtn);
 
@@ -416,7 +416,15 @@ async function generatePairingToken() {
       qrUri += `&label=${encodeURIComponent(deviceLabel)}`;
     }
     qrUri += `&interval=${interval}&wifi=${wifiOnly ? '1' : '0'}`;
-    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(qrUri, 212) : '';
+    let qrSvg = '';
+    let qrWarning = '';
+    if (window.PhoneMonQR) {
+      try {
+        qrSvg = window.PhoneMonQR.renderSvg(qrUri, 212);
+      } catch (_) {
+        qrWarning = 'The pairing payload exceeds QR capacity. Use the manual token below.';
+      }
+    }
     const encodedSummary = [
       ingestUrl ? `URL: ${escapeHtml(ingestUrl)}` : null,
       data.device_id ? `ID: ${escapeHtml(data.device_id)}` : null,
@@ -424,11 +432,14 @@ async function generatePairingToken() {
       `Interval: ${interval}m`,
       wifiOnly ? 'Wi-Fi only' : 'Any network'
     ].filter(Boolean).join(' • ');
+    const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
+    const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
     pairingTokenBox.innerHTML =
-      `<div class="qr-frame">${qrSvg}</div>` +
+      qrBlock +
       `<div class="token-meta">` +
       `<p><strong>Scan in PhoneMon</strong> (expires ${escapeHtml(exp)}).</p>` +
-      `<p class="mono" style="font-size:12px;">${encodedSummary}</p>` +
+      qrWarningHtml +
+      `<p class="mono token-summary">${encodedSummary}</p>` +
       `<p>Manual token fallback:</p>` +
       `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
       `</div>`;
@@ -462,7 +473,7 @@ async function generateUnlockQr(explicitDeviceId) {
       `<div class="qr-frame">${qrSvg}</div>` +
       `<div class="token-meta">` +
       `<p><strong>Settings Unlock QR</strong> for ${scope} (expires ${escapeHtml(exp)}, 3-minute window).</p>` +
-      `<p>Scan this code in PhoneMon to unlock settings once. Reuse is blocked.</p>` +
+      `<p>Scan this code in PhoneMon to unlock settings once. PhoneMon blocks reuse.</p>` +
       `</div>`;
     pairingTokenBox.hidden = false;
   } catch (err) {
@@ -619,8 +630,10 @@ function renderAxisLabels(axis, buckets) {
 function clearSummary() {
   document.getElementById('metricScreen').textContent = '--';
   document.getElementById('metricForeground').textContent = '--';
+  document.getElementById('foregroundListTotal').textContent = '--';
   document.getElementById('metricPip').textContent = '--';
   document.getElementById('metricLocked').textContent = '--';
+  document.getElementById('metricHotspot').textContent = '--';
   document.getElementById('metricHealth').textContent = '--';
   document.getElementById('timeline').innerHTML = '';
   document.getElementById('axisLabels').innerHTML = '';
@@ -629,6 +642,7 @@ function clearSummary() {
   document.getElementById('pipTableWrap').innerHTML = '';
   document.getElementById('lockedTableWrap').innerHTML = '';
   document.getElementById('sessionListWrap').innerHTML = '';
+  document.getElementById('hotspotTableWrap').innerHTML = '';
 }
 
 function renderSummary(data) {

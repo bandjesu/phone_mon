@@ -5,10 +5,13 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.spec.ECGenParameterSpec
 
 /**
@@ -56,14 +59,27 @@ class DeviceKeyStore {
         }
     }
 
-    fun getPublicKey(alias: String = DEFAULT_KEY_ALIAS): java.security.PublicKey? {
+    /**
+     * Returns the public key for the alias, or null when the alias does not exist in Android Keystore.
+     * Throws GeneralSecurityException or IOException on Keystore access failures.
+     */
+    @Throws(GeneralSecurityException::class, IOException::class)
+    fun getPublicKeyOrThrow(alias: String = DEFAULT_KEY_ALIAS): PublicKey? {
         synchronized(keyLock) {
-            return try {
-                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                ks.getCertificate(alias)?.publicKey
-            } catch (_: Exception) {
-                null
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!ks.containsAlias(alias)) {
+                return null
             }
+            return ks.getCertificate(alias)?.publicKey
+        }
+    }
+
+    fun getPublicKey(alias: String = DEFAULT_KEY_ALIAS): PublicKey? {
+        return try {
+            getPublicKeyOrThrow(alias)
+        } catch (_: Exception) {
+            // Return null for callers that treat transient Keystore errors as an unavailable key.
+            null
         }
     }
 

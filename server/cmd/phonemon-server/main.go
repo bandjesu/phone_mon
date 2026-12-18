@@ -179,7 +179,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 	select {
 	case shutdownErr := <-shutdownErrCh:
 		if shutdownErr != nil {
-			return fmt.Errorf("stop server: %w", shutdownErr)
+			return finishShutdownError(srv, shutdownErr)
 		}
 	case sig, ok := <-secondSigCh:
 		if ok {
@@ -193,12 +193,20 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 			}
 		} else {
 			if shutdownErr := <-shutdownErrCh; shutdownErr != nil {
-				return fmt.Errorf("stop server: %w", shutdownErr)
+				return finishShutdownError(srv, shutdownErr)
 			}
 		}
 	}
 
 	return nil
+}
+
+// Force-close active connections so handlers cannot hit the closed SQLite store.
+func finishShutdownError(srv *http.Server, shutdownErr error) error {
+	if closeErr := srv.Close(); closeErr != nil {
+		return fmt.Errorf("stop server: %w", errors.Join(shutdownErr, closeErr))
+	}
+	return fmt.Errorf("stop server: %w", shutdownErr)
 }
 
 func envOrDefault(getenv func(string) (string, bool), key, fallback string) string {

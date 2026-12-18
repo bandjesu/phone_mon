@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
@@ -90,7 +91,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTestConnection: MaterialButton
     private lateinit var btnSyncNow: MaterialButton
 
-    private var unlockedUntilMs: Long = 0L
+    private var unlockedUntilElapsedMs: Long = 0L
     private var networkBusy: Boolean = false
     private var selectedDayOffset: Int = 0 // 0 = Today, -6 = 6 days ago (7 days total)
 
@@ -105,7 +106,7 @@ class MainActivity : AppCompatActivity() {
     private val scanQrLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
         if (isSettingsLocked()) {
-            txtResult.text = "Settings are locked. Scan an unlock QR code first."
+            txtResult.text = SETTINGS_LOCKED_MESSAGE
             return@registerForActivityResult
         }
         val parsed = PairingQrParser.parse(raw)
@@ -157,9 +158,16 @@ class MainActivity : AppCompatActivity() {
         )
         when (verifyResult) {
             is UnlockQrVerifier.VerifyResult.Valid -> {
-                config.recordUsedUnlockNonce(verifyResult.nonce, verifyResult.issuedAtMs, nowMs)
-                unlockedUntilMs = nowMs + UNLOCK_SESSION_MS
-                txtResult.text = "Settings unlocked for this session."
+                try {
+                    config.recordUsedUnlockNonce(verifyResult.nonce, verifyResult.issuedAtMs, nowMs)
+                } catch (e: IOException) {
+                    txtResult.text = SyncProtocol.truncateStatus(
+                        "Cannot save unlock state: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                    return@registerForActivityResult
+                }
+                unlockedUntilElapsedMs = SystemClock.elapsedRealtime() + UNLOCK_SESSION_MS
+                txtResult.text = "PhoneMon unlocked settings for this session."
                 applyLockUiState()
             }
             is UnlockQrVerifier.VerifyResult.Rejected -> {
@@ -261,8 +269,8 @@ class MainActivity : AppCompatActivity() {
             scanUnlockQrLauncher.launch(options)
         }
         btnLockSettings.setOnClickListener {
-            unlockedUntilMs = 0L
-            txtResult.text = "Settings locked."
+            unlockedUntilElapsedMs = 0L
+            txtResult.text = "PhoneMon locked settings."
             applyLockUiState()
         }
 
@@ -302,33 +310,33 @@ class MainActivity : AppCompatActivity() {
 
         btnSaveConfig.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             if (!persistFormSettings()) {
                 return@setOnClickListener
             }
             SyncScheduler.ensureScheduled(this)
-            txtResult.text = "Settings saved persistently."
+            txtResult.text = "PhoneMon saved settings."
         }
 
         btnImportP12.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             pickP12.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*"))
         }
         btnImportCa.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             pickCa.launch(arrayOf("application/x-x509-ca-cert", "application/x-pem-file", "*/*"))
         }
         btnClearCerts.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             txtResult.text = "Deleting saved certificates..."
@@ -349,7 +357,7 @@ class MainActivity : AppCompatActivity() {
 
         btnScanQr.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             val options = ScanOptions().apply {
@@ -363,7 +371,7 @@ class MainActivity : AppCompatActivity() {
 
         btnPairDevice.setOnClickListener {
             if (isSettingsLocked()) {
-                txtResult.text = "Settings are locked. Scan an unlock QR code first."
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
             startPairing(editPairingToken.text.toString())
@@ -480,7 +488,7 @@ class MainActivity : AppCompatActivity() {
         appTotalsContainer.removeAllViews()
         if (items.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "No app activity recorded for this day."
+                text = "PhoneMon recorded no app activity for this day."
                 textSize = 13f
                 setPadding(0, dp(6), 0, dp(6))
             }
@@ -514,14 +522,14 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
-        unlockedUntilMs = 0L
+        unlockedUntilElapsedMs = 0L
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
     private fun isSettingsLocked(): Boolean {
         if (!config.isPaired) return false
-        return System.currentTimeMillis() >= unlockedUntilMs
+        return SystemClock.elapsedRealtime() >= unlockedUntilElapsedMs
     }
 
     private fun applyLockUiState() {
@@ -531,11 +539,12 @@ class MainActivity : AppCompatActivity() {
         if (paired) {
             if (locked) {
                 txtLockStatus.text =
-                    "Settings are locked because this device is paired. Scan a 3-minute unlock QR code from the dashboard to edit settings."
+                    "PhoneMon locks settings while this device is paired. Scan a 3-minute unlock QR code from the dashboard to edit settings."
                 btnUnlockQr.visibility = View.VISIBLE
                 btnLockSettings.visibility = View.GONE
             } else {
-                txtLockStatus.text = "Settings unlocked for this session. Tap Lock Settings Now when finished."
+                txtLockStatus.text =
+                    "PhoneMon unlocked settings for this session. Tap Lock Settings Now when you finish."
                 btnUnlockQr.visibility = View.GONE
                 btnLockSettings.visibility = View.VISIBLE
             }
@@ -580,13 +589,20 @@ class MainActivity : AppCompatActivity() {
         val normalizedDeviceId = (deviceIdValidation as ConfigValidator.ValidationResult.Valid).normalized
         val normalizedInterval = (intervalValidation as ConfigValidator.ValidationResult.Valid).normalized.toInt()
 
-        config.saveServerSettings(
-            ingestBaseUrl = normalizedUrl,
-            deviceId = normalizedDeviceId,
-            deviceLabel = editDeviceLabel.text.toString(),
-            reportIntervalMinutes = normalizedInterval,
-            wifiOnly = checkWifiOnly.isChecked
-        )
+        try {
+            config.saveServerSettings(
+                ingestBaseUrl = normalizedUrl,
+                deviceId = normalizedDeviceId,
+                deviceLabel = editDeviceLabel.text.toString(),
+                reportIntervalMinutes = normalizedInterval,
+                wifiOnly = checkWifiOnly.isChecked
+            )
+        } catch (e: IOException) {
+            txtResult.text = SyncProtocol.truncateStatus(
+                "Cannot save settings: ${e.message ?: e.javaClass.simpleName}"
+            )
+            return false
+        }
         editIngestUrl.setText(normalizedUrl)
         editDeviceId.setText(normalizedDeviceId)
         editReportInterval.setText(normalizedInterval.toString())
@@ -604,7 +620,7 @@ class MainActivity : AppCompatActivity() {
             runIfActive {
                 if (res.success) {
                     editPairingToken.setText("")
-                    unlockedUntilMs = 0L
+                    unlockedUntilElapsedMs = 0L
                 }
                 txtResult.text = res.message
                 setNetworkButtonsEnabled(true)
@@ -618,7 +634,7 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {
-            // OEM builds can omit optional Settings intents; show guidance instead of crashing.
+            // OEM builds can omit optional Settings intents. Show guidance instead of crashing.
             txtResult.text = unavailableMessage
         }
     }
@@ -671,6 +687,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun importP12(uri: Uri) {
+        if (isSettingsLocked()) {
+            txtResult.text = SETTINGS_LOCKED_MESSAGE
+            return
+        }
         val passChars = editP12Password.text.toString().toCharArray()
         txtResult.text = "Importing client certificate..."
         ioExecutor.execute {
@@ -688,7 +708,7 @@ class MainActivity : AppCompatActivity() {
             runIfActive {
                 if (resultMessage == null) {
                     editP12Password.setText("")
-                    txtResult.text = "Client certificate imported."
+                    txtResult.text = "PhoneMon imported the client certificate."
                 } else {
                     txtResult.text = resultMessage
                 }
@@ -698,12 +718,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun importCa(uri: Uri) {
+        if (isSettingsLocked()) {
+            txtResult.text = SETTINGS_LOCKED_MESSAGE
+            return
+        }
         txtResult.text = "Importing custom CA..."
         ioExecutor.execute {
             val resultMessage = try {
                 val bytes = readBoundedUriBytes(uri)
                 certStore.saveCustomCa(bytes)
-                "Custom CA certificate imported."
+                "PhoneMon imported the custom CA certificate."
             } catch (e: Exception) {
                 SyncProtocol.truncateStatus(
                     "Cannot import custom CA: ${e.message ?: e.javaClass.simpleName}"
@@ -758,6 +782,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val SETTINGS_LOCKED_MESSAGE = "PhoneMon locked settings. Scan an unlock QR code first."
         private const val MAX_IMPORT_BYTES = 256 * 1024
         private const val UNLOCK_SESSION_MS = 10L * 60L * 1000L
         private const val MAX_HISTORY_DAYS = 7

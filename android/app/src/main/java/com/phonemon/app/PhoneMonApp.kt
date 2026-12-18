@@ -12,9 +12,11 @@ class PhoneMonApp : Application() {
     override fun onCreate() {
         super.onCreate()
         database = LocalDatabase(this)
-        Executors.newSingleThreadExecutor().execute {
+        val exec = Executors.newSingleThreadExecutor()
+        exec.execute {
             database.verifyIntegrity()
         }
+        exec.shutdown()
         SyncScheduler.ensureScheduled(this)
     }
 }

@@ -804,7 +804,7 @@ func TestRecordServerCheckinOwnershipAndResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth kid-1: %v", err)
 	}
-	// Expect 2 checkins (2 valid pings; SaveBatch no longer records server checkins). The spoofed ping must not exist.
+	// Expect 2 valid pings in server_checkins. The spoofed ping must not exist.
 	if len(checkins) != 2 {
 		t.Fatalf("expected 2 checkins, got %d: %+v", len(checkins), checkins)
 	}
@@ -878,5 +878,318 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 	}
 	if len(phbs) != 2 || len(pcheckins) != 1 {
 		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 1", len(phbs), len(pcheckins))
+	}
+}
+
+func TestQueryHotspotSessionsAndProfileHotspotSessions(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	b1 := model.ReportBatch{
+		BatchID:  "hs-b1",
+		DeviceID: "kid-1",
+		SentAtMs: base + 10000,
+		HotspotSessions: []model.HotspotSession{
+			{ID: "before", StartMs: base, EndMs: base + 1000, Source: "wifi_ap"},
+			{ID: "overlap-start", StartMs: base + 500, EndMs: base + 1500, Source: "wifi_ap"},
+			{ID: "inside", StartMs: base + 1200, EndMs: base + 1800, Source: "tethering"},
+			{ID: "after", StartMs: base + 2000, EndMs: base + 3000, Source: "wifi_ap"},
+		},
+	}
+	b2 := model.ReportBatch{
+		BatchID:  "hs-b2",
+		DeviceID: "kid-2",
+		SentAtMs: base + 10000,
+		HotspotSessions: []model.HotspotSession{
+			{ID: "other-dev", StartMs: base + 1300, EndMs: base + 1900, Source: "wifi_ap"},
+		},
+	}
+	b3 := model.ReportBatch{
+		BatchID:  "hs-b3",
+		DeviceID: "unassigned-dev",
+		SentAtMs: base + 10000,
+		HotspotSessions: []model.HotspotSession{
+			{ID: "excluded", StartMs: base + 1400, EndMs: base + 1700, Source: "wifi_ap"},
+		},
+	}
+	for _, b := range []model.ReportBatch{b1, b2, b3} {
+		if _, err := store.SaveBatch(ctx, b, b.DeviceID+"-cn", base+10000); err != nil {
+			t.Fatalf("SaveBatch %s: %v", b.DeviceID, err)
+		}
+	}
+
+	got, err := store.QueryHotspotSessions(ctx, "kid-1", base+1000, base+2000)
+	if err != nil {
+		t.Fatalf("QueryHotspotSessions: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != "overlap-start" || got[1].ID != "inside" || got[1].Source != "tethering" {
+		t.Fatalf("unexpected kid-1 hotspot sessions: %+v", got)
+	}
+
+	if err := store.UpsertProfile(ctx, "fam", "Family", base); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "kid-1", "fam"); err != nil {
+		t.Fatalf("AssignDeviceProfile kid-1: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "kid-2", "fam"); err != nil {
+		t.Fatalf("AssignDeviceProfile kid-2: %v", err)
+	}
+
+	profGot, err := store.QueryProfileHotspotSessions(ctx, "fam", base+1000, base+2000)
+	if err != nil {
+		t.Fatalf("QueryProfileHotspotSessions: %v", err)
+	}
+	if len(profGot) != 3 {
+		t.Fatalf("expected 3 profile hotspot sessions, got %d: %+v", len(profGot), profGot)
+	}
+	if profGot[0].ID != "overlap-start" || profGot[1].ID != "inside" || profGot[2].ID != "other-dev" {
+		t.Fatalf("unexpected profile hotspot order: %+v", profGot)
+	}
+}
+
+func TestGetOrCreateServerKey(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	genErr := errors.New("entropy failure")
+	_, _, err := store.GetOrCreateServerKey(ctx, "unlock-key", base, func() ([]byte, []byte, error) {
+		return nil, nil, genErr
+	})
+	if !errors.Is(err, genErr) {
+		t.Fatalf("GetOrCreateServerKey generator error = %v, want %v", err, genErr)
+	}
+
+	calls := 0
+	priv1, pub1, err := store.GetOrCreateServerKey(ctx, "unlock-key", base+1000, func() ([]byte, []byte, error) {
+		calls++
+		return []byte("priv-der-1"), []byte("pub-der-1"), nil
+	})
+	if err != nil {
+		t.Fatalf("GetOrCreateServerKey create: %v", err)
+	}
+	if calls != 1 || string(priv1) != "priv-der-1" || string(pub1) != "pub-der-1" {
+		t.Fatalf("unexpected created key: calls=%d priv=%q pub=%q", calls, priv1, pub1)
+	}
+
+	// Second call must reload the stored key without invoking generate.
+	priv2, pub2, err := store.GetOrCreateServerKey(ctx, "unlock-key", base+2000, func() ([]byte, []byte, error) {
+		calls++
+		return []byte("priv-der-2"), []byte("pub-der-2"), nil
+	})
+	if err != nil {
+		t.Fatalf("GetOrCreateServerKey reload: %v", err)
+	}
+	if calls != 1 || string(priv2) != "priv-der-1" || string(pub2) != "pub-der-1" {
+		t.Fatalf("unexpected reloaded key: calls=%d priv=%q pub=%q", calls, priv2, pub2)
+	}
+}
+
+func TestSaveBatchRejectsBackdatedReportAndAllowsDuplicateRetry(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	initial := sampleBatch("kid-backdate", "b-init", base+100000)
+	if inserted, err := store.SaveBatch(ctx, initial, "cn-bd", base+300000); err != nil || !inserted {
+		t.Fatalf("initial SaveBatch: inserted=%v err=%v", inserted, err)
+	}
+
+	// Duplicate retry of the initial batch succeeds idempotently.
+	if inserted, err := store.SaveBatch(ctx, initial, "cn-bd", base+310000); err != nil || inserted {
+		t.Fatalf("duplicate retry SaveBatch: inserted=%v err=%v, want inserted=false err=nil", inserted, err)
+	}
+
+	backdatedCases := []struct {
+		name  string
+		batch model.ReportBatch
+	}{
+		{
+			name: "older app session",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-app",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				AppSessions: []model.AppSession{
+					{ID: "a-old", PackageName: "com.a", StartMs: base, EndMs: base + 1000, Category: "foreground"},
+				},
+			},
+		},
+		{
+			name: "older pip session",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-pip",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				PipSessions: []model.PipSession{
+					{ID: "p-old", PipPackage: "com.p", StartMs: base, EndMs: base + 1000, Source: "accessibility"},
+				},
+			},
+		},
+		{
+			name: "older media session",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-media",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				MediaSessions: []model.MediaSession{
+					{ID: "m-old", PackageName: "com.m", StartMs: base, EndMs: base + 1000, ScreenState: "locked", AudioOutput: "speaker"},
+				},
+			},
+		},
+		{
+			name: "older hotspot session",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-hs",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				HotspotSessions: []model.HotspotSession{
+					{ID: "h-old", StartMs: base, EndMs: base + 1000, Source: "wifi_ap"},
+				},
+			},
+		},
+		{
+			name: "older single heartbeat",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-hb",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				Heartbeat: &model.Heartbeat{
+					TimestampMs: base + 1000,
+				},
+			},
+		},
+		{
+			name: "older heartbeat slice",
+			batch: model.ReportBatch{
+				BatchID:  "b-old-hbs",
+				DeviceID: "kid-backdate",
+				SentAtMs: base + 320000,
+				Heartbeats: []model.Heartbeat{
+					{TimestampMs: base + 1000},
+				},
+			},
+		},
+	}
+
+	for _, tc := range backdatedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			inserted, err := store.SaveBatch(ctx, tc.batch, "cn-bd", base+330000)
+			if !errors.Is(err, ErrBackdatedReport) || inserted {
+				t.Fatalf("SaveBatch(%s) = inserted=%v err=%v, want ErrBackdatedReport", tc.name, inserted, err)
+			}
+		})
+	}
+
+	// A newer batch with timestamps at or after the high-water mark succeeds.
+	forward := sampleBatch("kid-backdate", "b-forward", base+300000)
+	if inserted, err := store.SaveBatch(ctx, forward, "cn-bd", base+500000); err != nil || !inserted {
+		t.Fatalf("forward SaveBatch: inserted=%v err=%v", inserted, err)
+	}
+}
+
+func TestRecordSignedServerCheckin(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	// Unpaired device returns ErrNotFound.
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-owner", base+1000, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RecordSignedServerCheckin unpaired = %v, want ErrNotFound", err)
+	}
+
+	// Pair the device.
+	if err := store.CreatePairingToken(ctx, "tok-ping", "kid-signed-ping", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-ping", "kid-signed-ping", "Kid Ping", "cn-owner", []byte("spki"), "fp", true, "", base+100); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+
+	// Sequence 0 is rejected as replay.
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-owner", base+2000, 0); !errors.Is(err, ErrSequenceReplay) {
+		t.Fatalf("RecordSignedServerCheckin seq=0 = %v, want ErrSequenceReplay", err)
+	}
+
+	// Valid signed check-in advances last_seq and stores the check-in.
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-owner", base+3000, 5); err != nil {
+		t.Fatalf("RecordSignedServerCheckin seq=5: %v", err)
+	}
+	rec, err := store.GetDeviceKey(ctx, "kid-signed-ping")
+	if err != nil {
+		t.Fatalf("GetDeviceKey: %v", err)
+	}
+	if rec.LastSeq != 5 {
+		t.Fatalf("LastSeq = %d, want 5", rec.LastSeq)
+	}
+
+	// Same or lower sequence is rejected as replay.
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-owner", base+4000, 5); !errors.Is(err, ErrSequenceReplay) {
+		t.Fatalf("RecordSignedServerCheckin replay seq=5 = %v, want ErrSequenceReplay", err)
+	}
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-owner", base+4000, 4); !errors.Is(err, ErrSequenceReplay) {
+		t.Fatalf("RecordSignedServerCheckin rollback seq=4 = %v, want ErrSequenceReplay", err)
+	}
+
+	// Owner mismatch rolls back the sequence update and rejects the check-in.
+	if err := store.RecordSignedServerCheckin(ctx, "kid-signed-ping", "ping", "cn-attacker", base+5000, 6); !errors.Is(err, ErrDeviceOwnerMismatch) {
+		t.Fatalf("RecordSignedServerCheckin wrong cert CN = %v, want ErrDeviceOwnerMismatch", err)
+	}
+	rec, err = store.GetDeviceKey(ctx, "kid-signed-ping")
+	if err != nil {
+		t.Fatalf("GetDeviceKey after owner mismatch: %v", err)
+	}
+	if rec.LastSeq != 5 {
+		t.Fatalf("LastSeq after owner mismatch = %d, want 5", rec.LastSeq)
+	}
+
+	// Confirm only the single valid check-in exists and last_seen_ms updated.
+	_, checkins, err := store.QueryHealth(ctx, "kid-signed-ping", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryHealth: %v", err)
+	}
+	if len(checkins) != 1 || checkins[0].ReceivedAtMs != base+3000 || checkins[0].ClientCertCN != "cn-owner" {
+		t.Fatalf("unexpected checkins: %+v", checkins)
+	}
+	devices, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devices) != 1 || devices[0].LastSeenMs != base+3000 {
+		t.Fatalf("unexpected devices: %+v", devices)
+	}
+}
+
+func TestOpenSQLiteRejectsSymlinks(t *testing.T) {
+	cases := []struct {
+		name   string
+		suffix string
+	}{
+		{name: "db file symlink", suffix: ""},
+		{name: "wal sidecar symlink", suffix: "-wal"},
+		{name: "shm sidecar symlink", suffix: "-shm"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target.file")
+			if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+				t.Fatalf("WriteFile target: %v", err)
+			}
+			dbPath := filepath.Join(dir, "phonemon.db")
+			if err := os.Symlink(target, dbPath+tc.suffix); err != nil {
+				t.Fatalf("Symlink: %v", err)
+			}
+			store, err := OpenSQLite(dbPath)
+			if err == nil {
+				if closeErr := store.Close(); closeErr != nil {
+					t.Errorf("Close: %v", closeErr)
+				}
+				t.Fatalf("expected OpenSQLite to reject %s", tc.name)
+			}
+		})
 	}
 }

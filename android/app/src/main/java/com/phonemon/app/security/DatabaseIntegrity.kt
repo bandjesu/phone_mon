@@ -26,7 +26,8 @@ object DatabaseIntegrity {
         pips: List<PipSessionRecord>,
         media: List<MediaSessionRecord>,
         hotspots: List<HotspotSessionRecord>,
-        heartbeats: List<HeartbeatRecord>
+        heartbeats: List<HeartbeatRecord>,
+        includeMediaMetadata: Boolean = true
     ): String {
         val md = MessageDigest.getInstance("SHA-256")
         updateField(md, "db-state-v1")
@@ -63,8 +64,10 @@ object DatabaseIntegrity {
             updateField(md, m.endMs.toString())
             updateField(md, m.screenState)
             updateField(md, m.audioOutput)
-            updateField(md, m.mediaTitle)
-            updateField(md, m.mediaArtist)
+            if (includeMediaMetadata) {
+                updateField(md, m.mediaTitle)
+                updateField(md, m.mediaArtist)
+            }
         }
 
         updateField(md, "hotspots:${hotspots.size}")
@@ -105,16 +108,16 @@ object DatabaseIntegrity {
         publicKey: PublicKey?
     ): IntegrityResult {
         if (sealedSeq <= 0L) {
-            return IntegrityResult.Tampered("Database seal sequence is invalid.")
+            return IntegrityResult.Tampered("The database seal sequence is invalid.")
         }
         if (sealedSeq < expectedMinSeq) {
-            return IntegrityResult.Tampered("Database rollback detected (seq=$sealedSeq < expected=$expectedMinSeq).")
+            return IntegrityResult.Tampered("The verifier detected a database rollback (seq=$sealedSeq < expected=$expectedMinSeq).")
         }
         if (!sealedDigestHex.equals(actualDigestHex, ignoreCase = true)) {
             return IntegrityResult.Tampered("Local database rows do not match the hardware-signed digest.")
         }
         if (publicKey == null) {
-            return IntegrityResult.Tampered("Database integrity signing key is missing from Android Keystore.")
+            return IntegrityResult.Tampered("Android Keystore does not contain the database signing key.")
         }
         val payload = canonicalSealPayload(sealedSeq, actualDigestHex)
         val ok = try {
@@ -123,7 +126,7 @@ object DatabaseIntegrity {
             false
         }
         if (!ok) {
-            return IntegrityResult.Tampered("Database integrity hardware signature verification failed.")
+            return IntegrityResult.Tampered("The hardware signature on the database seal is invalid.")
         }
         return IntegrityResult.Valid(sealedSeq)
     }
