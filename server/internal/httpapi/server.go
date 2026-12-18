@@ -60,14 +60,15 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc(prefix+"/ping", handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
 
 	// Private dashboard API routes intended for LAN-only access.
-	mux.HandleFunc("/api/v1/devices", handleListDevices(cfg.Store))
+	mux.HandleFunc("/api/v1/devices", handleDevices(cfg.Store))
+	mux.HandleFunc("/api/v1/devices/rename", handleRenameDevice(cfg.Store))
 	mux.HandleFunc("/api/v1/devices/profile", handleAssignDeviceProfile(cfg.Store))
 	mux.HandleFunc("/api/v1/devices/pairing", handleRevokeDevicePairing(cfg.Store))
 	mux.HandleFunc("/api/v1/pairing/start", handleStartPairing(cfg.Store, cfg.Now))
 	mux.HandleFunc("/api/v1/unlock/start", handleStartUnlock(cfg.Store, cfg.Now))
 	mux.HandleFunc("/api/v1/tamper", handleListTamperEvents(cfg.Store))
 	mux.HandleFunc("/api/v1/profiles", handleProfiles(cfg.Store, cfg.Now))
-	mux.HandleFunc("/api/v1/timeline", handleTimeline(cfg.Store))
+	mux.HandleFunc("/api/v1/timeline", handleTimeline(cfg.Store, cfg.Now))
 
 	if cfg.StaticFS != nil {
 		mux.Handle("/", http.FileServer(http.FS(cfg.StaticFS)))
@@ -786,20 +787,80 @@ func handleListTamperEvents(store storage.Store) http.HandlerFunc {
 	}
 }
 
-func handleListDevices(store storage.Store) http.HandlerFunc {
+func handleDevices(store storage.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+		switch r.Method {
+		case http.MethodGet:
+			devices, err := store.ListDevices(r.Context())
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to load devices")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"devices": devices,
+			})
+		case http.MethodDelete:
+			deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+			if !model.ValidDeviceID(deviceID) {
+				writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+				return
+			}
+			if err := store.DeleteDevice(r.Context(), deviceID); err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					writeJSONError(w, http.StatusNotFound, "device does not exist")
+					return
+				}
+				writeJSONError(w, http.StatusInternalServerError, "server failed to delete device")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "deleted",
+				"device_id": deviceID,
+			})
+		default:
+			w.Header().Set("Allow", "GET, DELETE")
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires GET or DELETE")
+		}
+	}
+}
+
+func handleRenameDevice(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
 			return
 		}
-		devices, err := store.ListDevices(r.Context())
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "server failed to load devices")
+		var req struct {
+			DeviceID    string `json:"device_id"`
+			DeviceLabel string `json:"device_label"`
+		}
+		if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+			writeJSONError(w, status, msg)
+			return
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		req.DeviceLabel = strings.TrimSpace(req.DeviceLabel)
+		if !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		if req.DeviceLabel == "" || len(req.DeviceLabel) > 128 {
+			writeJSONError(w, http.StatusBadRequest, "device_label must contain 1 to 128 characters")
+			return
+		}
+		if err := store.RenameDevice(r.Context(), req.DeviceID, req.DeviceLabel); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "device does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to rename device")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"devices": devices,
+			"status":       "renamed",
+			"device_id":    req.DeviceID,
+			"device_label": req.DeviceLabel,
 		})
 	}
 }
@@ -939,7 +1000,7 @@ func handleAssignDeviceProfile(store storage.Store) http.HandlerFunc {
 	}
 }
 
-func handleTimeline(store storage.Store) http.HandlerFunc {
+func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -990,12 +1051,13 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 		}
 
 		var (
-			apps       []model.AppSession
-			pips       []model.PipSession
-			media      []model.MediaSession
-			hotspots   []model.HotspotSession
-			heartbeats []model.Heartbeat
-			checkins   []model.ServerCheckin
+			apps         []model.AppSession
+			pips         []model.PipSession
+			media        []model.MediaSession
+			hotspots     []model.HotspotSession
+			heartbeats   []model.Heartbeat
+			checkins     []model.ServerCheckin
+			tamperEvents []model.TamperEvent
 		)
 		if profileID != "" {
 			apps, pips, media, err = store.QueryProfileSessions(r.Context(), profileID, startMs, endMs)
@@ -1017,6 +1079,11 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
 				return
 			}
+			tamperEvents, err = store.QueryProfileTamperEvents(r.Context(), profileID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query tamper events")
+				return
+			}
 		} else {
 			apps, pips, media, err = store.QuerySessions(r.Context(), deviceID, startMs, endMs)
 			if err != nil {
@@ -1033,10 +1100,17 @@ func handleTimeline(store storage.Store) http.HandlerFunc {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
 				return
 			}
+			tamperEvents, err = store.QueryTamperEvents(r.Context(), deviceID, startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query tamper events")
+				return
+			}
 		}
 		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, apps, pips, media)
 		aggregate.AttachHotspot(&summary, hotspots)
 		aggregate.AttachHealth(&summary, heartbeats, checkins)
+		aggregate.AttachMissedCheckins(&summary, heartbeats, checkins, now().UnixMilli())
+		aggregate.AttachTamperEvents(&summary, tamperEvents)
 		writeJSON(w, http.StatusOK, summary)
 	}
 }

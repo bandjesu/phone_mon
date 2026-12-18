@@ -27,6 +27,16 @@
         <option value="15">15-minute blocks</option>
         <option value="60">Hourly blocks</option>
       </select>
+      <select id="autoRefreshSelect" aria-label="Auto-refresh interval">
+        <option value="5">Auto: 5 min</option>
+        <option value="10">Auto: 10 min</option>
+        <option value="15" selected>Auto: 15 min</option>
+        <option value="30">Auto: 30 min</option>
+        <option value="60">Auto: 1 hour</option>
+        <option value="120">Auto: 2 hours</option>
+        <option value="240">Auto: 4 hours</option>
+        <option value="480">Auto: 8 hours</option>
+      </select>
       <button id="refreshBtn" type="button" class="btn-primary">Refresh</button>
     </div>
   </header>
@@ -76,6 +86,8 @@
         <span><span class="dot status-degraded"></span>Permissions OFF</span>
         <span><span class="dot status-missing"></span>No Heartbeat</span>
         <span><span class="dot checkin-dot-legend"></span>Live Check-in</span>
+        <span><span class="dot missed-dot-legend"></span>Missed Check-in</span>
+        <span><span class="dot tamper-dot-legend"></span>Audit / Integrity Event</span>
       </div>
       <div class="timeline-wrap">
         <div class="timeline" id="timeline"></div>

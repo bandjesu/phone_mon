@@ -232,7 +232,8 @@ func TestMethodNotAllowedSetsAllowHeader(t *testing.T) {
 	}{
 		{http.MethodPost, "/ingest/v1/ping", http.MethodGet},
 		{http.MethodGet, "/ingest/v1/report", http.MethodPost},
-		{http.MethodPost, "/api/v1/devices", http.MethodGet},
+		{http.MethodPost, "/api/v1/devices", "GET, DELETE"},
+		{http.MethodGet, "/api/v1/devices/rename", http.MethodPost},
 		{http.MethodPost, "/api/v1/timeline", http.MethodGet},
 	}
 

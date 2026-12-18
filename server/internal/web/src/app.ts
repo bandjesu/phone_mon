@@ -50,6 +50,8 @@ interface TimelineBucket {
   hotspot_ms: number;
   heartbeat_count: number;
   server_checkin_count: number;
+  missed_checkin?: boolean;
+  tamper_events?: TamperEvent[];
   status: 'alive' | 'degraded' | 'missing' | string;
   disabled_permissions?: string[];
   apps?: Record<string, number>;
@@ -117,6 +119,8 @@ interface TimelineSummary {
   total_hotspot_ms: number;
   total_heartbeats: number;
   total_server_checkins: number;
+  total_missed_checkins?: number;
+  total_tamper_events?: number;
   buckets?: TimelineBucket[];
   app_totals?: AppTotal[];
   pip_totals?: PipTotal[];
@@ -124,6 +128,7 @@ interface TimelineSummary {
   pip_sessions?: PipSession[];
   locked_media_sessions?: MediaSession[];
   hotspot_sessions?: HotspotSession[];
+  tamper_events?: TamperEvent[];
 }
 
 interface DevicesResponse {
@@ -186,6 +191,7 @@ function requireElement<T extends HTMLElement>(id: string): T {
 const deviceSelect = requireElement<HTMLSelectElement>('deviceSelect');
 const dateInput = requireElement<HTMLInputElement>('dateInput');
 const bucketSelect = requireElement<HTMLSelectElement>('bucketSelect');
+const autoRefreshSelect = document.getElementById('autoRefreshSelect') as HTMLSelectElement | null;
 const refreshBtn = requireElement<HTMLButtonElement>('refreshBtn');
 const errorBanner = requireElement<HTMLElement>('errorBanner');
 const profileIdInput = requireElement<HTMLInputElement>('profileIdInput');
@@ -205,8 +211,11 @@ let profilesCache: Profile[] = [];
 let tamperCache: TamperEvent[] = [];
 let tamperError = '';
 let timelineAbort: AbortController | null = null;
+let autoRefreshTimer: number | null = null;
 
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
+const MIN_AUTO_REFRESH_MIN = 5;
+const DEFAULT_AUTO_REFRESH_MIN = 15;
 
 function pad(n: number): string {
   return String(n).padStart(2, '0');
@@ -538,6 +547,15 @@ function renderPairingAndTamper(): void {
       const tdSeq = document.createElement('td');
       tdSeq.textContent = d.paired ? String(d.last_seq ?? 0) : '-';
       const tdAct = document.createElement('td');
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'btn-inline-gap';
+      renameBtn.textContent = 'Rename';
+      renameBtn.addEventListener('click', () => {
+        void promptRenameDevice(d.device_id, d.device_label || d.device_id);
+      });
+      tdAct.appendChild(renameBtn);
+
       if (d.paired) {
         const unlockBtn = document.createElement('button');
         unlockBtn.type = 'button';
@@ -548,17 +566,24 @@ function renderPairingAndTamper(): void {
         });
         tdAct.appendChild(unlockBtn);
 
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn-danger';
-        btn.textContent = 'Unpair';
-        btn.addEventListener('click', () => {
+        const unpairBtn = document.createElement('button');
+        unpairBtn.type = 'button';
+        unpairBtn.className = 'btn-inline-gap btn-danger';
+        unpairBtn.textContent = 'Unpair';
+        unpairBtn.addEventListener('click', () => {
           void revokeDevicePairing(d.device_id);
         });
-        tdAct.appendChild(btn);
-      } else {
-        tdAct.textContent = '-';
+        tdAct.appendChild(unpairBtn);
       }
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'btn-danger';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', () => {
+        void confirmDeleteDevice(d.device_id, d.device_label || d.device_id);
+      });
+      tdAct.appendChild(deleteBtn);
       tr.append(tdDev, tdKey, tdSeq, tdAct);
       tbody.appendChild(tr);
     }
@@ -701,6 +726,56 @@ async function revokeDevicePairing(deviceId: string): Promise<void> {
     await loadDirectory();
   } catch {
     showError('The dashboard failed to unpair the device.');
+  }
+}
+
+async function promptRenameDevice(deviceId: string, currentLabel: string): Promise<void> {
+  const nextLabel = window.prompt(`Enter a new name for device ${deviceId}:`, currentLabel);
+  if (nextLabel === null) {
+    return;
+  }
+  const trimmed = nextLabel.trim();
+  if (!trimmed) {
+    showError('Device name must not be empty.');
+    return;
+  }
+  try {
+    const res = await fetch('/api/v1/devices/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId, device_label: trimmed })
+    });
+    if (!res.ok) {
+      const errBody = await parseErrorBody(res);
+      showError(errBody.error || `The dashboard failed to rename the device (HTTP ${res.status}).`);
+      return;
+    }
+    syncErrorBanner();
+    await loadDirectory();
+  } catch {
+    showError('The dashboard failed to rename the device.');
+  }
+}
+
+async function confirmDeleteDevice(deviceId: string, label: string): Promise<void> {
+  const confirmed = window.confirm(`Delete device "${label}" (${deviceId}) and all stored telemetry?`);
+  if (!confirmed) {
+    return;
+  }
+  try {
+    const res = await fetch(`/api/v1/devices?device_id=${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE'
+    });
+    if (!res.ok) {
+      const errBody = await parseErrorBody(res);
+      showError(errBody.error || `The dashboard failed to delete the device (HTTP ${res.status}).`);
+      return;
+    }
+    syncErrorBanner();
+    await loadDirectory();
+    await loadTimeline();
+  } catch {
+    showError('The dashboard failed to delete the device.');
   }
 }
 
@@ -889,6 +964,19 @@ function renderSummary(data: TimelineSummary): void {
     const totalPct = screenPct + pipPct + lockedPct + hotspotPct;
     const scale = totalPct > 100 ? 100 / totalPct : 1;
 
+    const bucketTamper = b.tamper_events ?? [];
+    if (bucketTamper.length > 0) {
+      const tDot = document.createElement('div');
+      tDot.className = 'tamper-dot';
+      tDot.title = `${bucketTamper.length} audit/integrity event(s)`;
+      col.appendChild(tDot);
+    }
+    if (b.missed_checkin) {
+      const mDot = document.createElement('div');
+      mDot.className = 'missed-dot';
+      mDot.title = 'Missed expected server check-in';
+      col.appendChild(mDot);
+    }
     if (b.server_checkin_count > 0) {
       const dot = document.createElement('div');
       dot.className = 'checkin-dot';
@@ -933,6 +1021,9 @@ function renderSummary(data: TimelineSummary): void {
       const lockedList = Object.entries(b.locked_apps ?? {})
         .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
       const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
+      const tamperList = (b.tamper_events ?? [])
+        .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
+        .join(', ');
       const statusText =
         st === 'alive' ? 'Alive (all permissions OK)' :
         st === 'degraded' ? `Permissions OFF (${disabledList})` :
@@ -941,10 +1032,13 @@ function renderSummary(data: TimelineSummary): void {
       detail.innerHTML =
         `<strong>${fmtClock(b.start_ms)} - ${fmtClock(b.end_ms)}</strong> | ` +
         `Status: <strong>${statusText}</strong> | ` +
-        `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}<br>` +
+        `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}` +
+        (b.missed_checkin ? ' | <span class="pill warn">Missed check-in</span>' : '') +
+        `<br>` +
         `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
         `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)} | ` +
         `Hotspot: ${fmtDuration(b.hotspot_ms)}` +
+        (tamperList ? `<br><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span>` : '') +
         (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
         (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
         (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
@@ -1047,6 +1141,31 @@ function renderTable<T>(
   wrap.innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
 }
 
+async function refreshDashboard(): Promise<void> {
+  await loadDirectory();
+  await loadTimeline();
+}
+
+function scheduleAutoRefresh(rawMinutes: number): void {
+  const minutes = Number.isFinite(rawMinutes) && rawMinutes >= MIN_AUTO_REFRESH_MIN
+    ? Math.floor(rawMinutes)
+    : DEFAULT_AUTO_REFRESH_MIN;
+  if (autoRefreshSelect) {
+    autoRefreshSelect.value = String(minutes);
+  }
+  try {
+    localStorage.setItem('phonemon_auto_refresh_min', String(minutes));
+  } catch {
+    // Ignore storage errors in restricted browsers.
+  }
+  if (autoRefreshTimer !== null) {
+    window.clearInterval(autoRefreshTimer);
+  }
+  autoRefreshTimer = window.setInterval(() => {
+    void refreshDashboard();
+  }, minutes * 60 * 1000);
+}
+
 dateInput.value = todayLocalISO();
 if (pairIngestUrlInput) {
   try {
@@ -1055,6 +1174,23 @@ if (pairIngestUrlInput) {
   } catch {
     // Ignore storage errors in restricted browsers.
   }
+}
+if (autoRefreshSelect) {
+  let initialMin = DEFAULT_AUTO_REFRESH_MIN;
+  try {
+    const savedMin = parseInt(localStorage.getItem('phonemon_auto_refresh_min') ?? '', 10);
+    if (Number.isFinite(savedMin) && savedMin >= MIN_AUTO_REFRESH_MIN) {
+      initialMin = savedMin;
+    }
+  } catch {
+    // Ignore storage errors in restricted browsers.
+  }
+  scheduleAutoRefresh(initialMin);
+  autoRefreshSelect.addEventListener('change', () => {
+    scheduleAutoRefresh(parseInt(autoRefreshSelect.value, 10));
+  });
+} else {
+  scheduleAutoRefresh(DEFAULT_AUTO_REFRESH_MIN);
 }
 deviceSelect.addEventListener('change', () => {
   void loadTimeline();
@@ -1075,13 +1211,7 @@ generateUnlockBtn.addEventListener('click', () => {
   void generateUnlockQr();
 });
 refreshBtn.addEventListener('click', () => {
-  void (async () => {
-    await loadDirectory();
-    await loadTimeline();
-  })();
+  void refreshDashboard();
 });
 
-void (async () => {
-  await loadDirectory();
-  await loadTimeline();
-})();
+void refreshDashboard();

@@ -365,6 +365,36 @@ main {
   border-radius: 50%;
 }
 
+.missed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 2px solid #f97316;
+  background: transparent;
+  margin: 0 auto 2px auto;
+  flex-shrink: 0;
+}
+
+.missed-dot-legend {
+  border: 2px solid #f97316;
+  background: transparent;
+  border-radius: 50%;
+}
+
+.tamper-dot {
+  width: 7px;
+  height: 7px;
+  background: var(--color-destructive);
+  transform: rotate(45deg);
+  margin: 0 auto 3px auto;
+  flex-shrink: 0;
+}
+
+.tamper-dot-legend {
+  background: var(--color-destructive);
+  transform: rotate(45deg);
+}
+
 .axis-labels {
   display: flex;
   justify-content: space-between;

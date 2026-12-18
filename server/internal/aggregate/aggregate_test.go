@@ -487,3 +487,37 @@ func TestAttachHotspot(t *testing.T) {
 		})
 	}
 }
+
+func TestAttachMissedCheckinsAndTamperEvents(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+	hbs := []model.Heartbeat{{TimestampMs: base + 5*minMs, ReportIntervalMinutes: 15}}
+	// Check-ins at +0m, +18m (within 15m + 5m leeway -> NOT missed), then +48m (30m gap -> 1 missed at +33m).
+	checkins := []model.ServerCheckin{
+		{DeviceID: "d1", ReceivedAtMs: base},
+		{DeviceID: "d1", ReceivedAtMs: base + 18*minMs},
+		{DeviceID: "d1", ReceivedAtMs: base + 48*minMs},
+	}
+	AttachMissedCheckins(&summary, hbs, checkins, base+55*minMs)
+	if summary.TotalMissedCheckins != 1 {
+		t.Fatalf("TotalMissedCheckins = %d, want 1", summary.TotalMissedCheckins)
+	}
+	// +33m falls in bucket 6 (30m..35m).
+	if !summary.Buckets[6].MissedCheckin {
+		t.Fatalf("expected Buckets[6].MissedCheckin = true")
+	}
+
+	events := []model.TamperEvent{
+		{ID: 1, DeviceID: "d1", TimestampMs: base + 22*minMs, EventType: "ping_clock_drift", Details: "drifted"},
+		{ID: 2, DeviceID: "d1", TimestampMs: base + 90*minMs, EventType: "sig_invalid", Details: "out of window"},
+	}
+	AttachTamperEvents(&summary, events)
+	if summary.TotalTamperEvents != 1 || len(summary.TamperEvents) != 1 {
+		t.Fatalf("TotalTamperEvents = %d, want 1", summary.TotalTamperEvents)
+	}
+	if len(summary.Buckets[4].TamperEvents) != 1 || summary.Buckets[4].TamperEvents[0].EventType != "ping_clock_drift" {
+		t.Fatalf("unexpected Buckets[4].TamperEvents: %+v", summary.Buckets[4].TamperEvents)
+	}
+}

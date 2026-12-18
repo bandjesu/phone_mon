@@ -12,6 +12,8 @@ const (
 	msPerMinute = 60 * 1000
 	// maxBuckets caps bucket allocation while covering 31 days at 1-minute resolution (44,640).
 	maxBuckets = 50000
+	// checkinLeewayMs grants 5 minutes of jitter leeway before flagging a missed check-in.
+	checkinLeewayMs = 5 * msPerMinute
 )
 
 type interval struct {
@@ -21,20 +23,22 @@ type interval struct {
 
 // Bucket holds aggregated durations and health status for one fixed time window.
 type Bucket struct {
-	StartMs             int64            `json:"start_ms"`
-	EndMs               int64            `json:"end_ms"`
-	ScreenOnMs          int64            `json:"screen_on_ms"`
-	ForegroundMs        int64            `json:"foreground_ms"`
-	PipMs               int64            `json:"pip_ms"`
-	LockedMediaMs       int64            `json:"locked_media_ms"`
-	HotspotMs           int64            `json:"hotspot_ms"`
-	Status              string           `json:"status,omitempty"` // "alive", "degraded", or "missing"
-	HeartbeatCount      int              `json:"heartbeat_count"`
-	ServerCheckinCount  int              `json:"server_checkin_count"`
-	DisabledPermissions []string         `json:"disabled_permissions,omitempty"`
-	Apps                map[string]int64 `json:"apps,omitempty"`
-	PipApps             map[string]int64 `json:"pip_apps,omitempty"`
-	LockedApps          map[string]int64 `json:"locked_apps,omitempty"`
+	StartMs             int64               `json:"start_ms"`
+	EndMs               int64               `json:"end_ms"`
+	ScreenOnMs          int64               `json:"screen_on_ms"`
+	ForegroundMs        int64               `json:"foreground_ms"`
+	PipMs               int64               `json:"pip_ms"`
+	LockedMediaMs       int64               `json:"locked_media_ms"`
+	HotspotMs           int64               `json:"hotspot_ms"`
+	Status              string              `json:"status,omitempty"` // "alive", "degraded", or "missing"
+	HeartbeatCount      int                 `json:"heartbeat_count"`
+	ServerCheckinCount  int                 `json:"server_checkin_count"`
+	MissedCheckin       bool                `json:"missed_checkin,omitempty"`
+	TamperEvents        []model.TamperEvent `json:"tamper_events,omitempty"`
+	DisabledPermissions []string            `json:"disabled_permissions,omitempty"`
+	Apps                map[string]int64    `json:"apps,omitempty"`
+	PipApps             map[string]int64    `json:"pip_apps,omitempty"`
+	LockedApps          map[string]int64    `json:"locked_apps,omitempty"`
 }
 
 // AppTotal holds total duration for one application across the queried window.
@@ -73,6 +77,8 @@ type TimelineSummary struct {
 	TotalHotspotMs      int64                  `json:"total_hotspot_ms"`
 	TotalHeartbeats     int                    `json:"total_heartbeats"`
 	TotalServerCheckins int                    `json:"total_server_checkins"`
+	TotalMissedCheckins int                    `json:"total_missed_checkins"`
+	TotalTamperEvents   int                    `json:"total_tamper_events"`
 	AliveBuckets        int                    `json:"alive_buckets"`
 	DegradedBuckets     int                    `json:"degraded_buckets"`
 	MissingBuckets      int                    `json:"missing_buckets"`
@@ -83,6 +89,7 @@ type TimelineSummary struct {
 	PipSessions         []model.PipSession     `json:"pip_sessions"`
 	LockedSessions      []model.MediaSession   `json:"locked_media_sessions"`
 	HotspotSessions     []model.HotspotSession `json:"hotspot_sessions"`
+	TamperEvents        []model.TamperEvent    `json:"tamper_events"`
 }
 
 // BuildTimeline splits raw sessions into fixed-width buckets and computes totals.
@@ -615,6 +622,96 @@ func disabledPermissions(hb model.Heartbeat) []string {
 		out = append(out, "battery_opt")
 	}
 	return out
+}
+
+// AttachMissedCheckins flags buckets where an expected periodic server check-in did not arrive
+// within the device report interval plus a 5-minute leeway.
+func AttachMissedCheckins(
+	summary *TimelineSummary,
+	heartbeats []model.Heartbeat,
+	checkins []model.ServerCheckin,
+	nowMs int64,
+) {
+	if summary == nil || len(summary.Buckets) == 0 || len(checkins) == 0 {
+		return
+	}
+	bucketMs := int64(summary.BucketMinutes) * msPerMinute
+	if bucketMs <= 0 {
+		bucketMs = 5 * msPerMinute
+	}
+
+	expectedIntervalMin := 15
+	for _, hb := range heartbeats {
+		if hb.ReportIntervalMinutes >= 15 {
+			expectedIntervalMin = hb.ReportIntervalMinutes
+		}
+	}
+	expectedIntervalMs := int64(expectedIntervalMin) * msPerMinute
+
+	sorted := make([]model.ServerCheckin, len(checkins))
+	copy(sorted, checkins)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ReceivedAtMs < sorted[j].ReceivedAtMs
+	})
+
+	horizonMs := summary.WindowEndMs
+	if nowMs > 0 && nowMs < horizonMs {
+		horizonMs = nowMs
+	}
+
+	markMissedRange := func(startCheckinMs, endBoundMs int64) {
+		if endBoundMs-startCheckinMs <= expectedIntervalMs+checkinLeewayMs {
+			return
+		}
+		for expectedMs := startCheckinMs + expectedIntervalMs; expectedMs+checkinLeewayMs < endBoundMs; expectedMs += expectedIntervalMs {
+			if expectedMs < summary.WindowStartMs || expectedMs >= summary.WindowEndMs {
+				continue
+			}
+			idx := int((expectedMs - summary.WindowStartMs) / bucketMs)
+			if idx >= 0 && idx < len(summary.Buckets) {
+				summary.Buckets[idx].MissedCheckin = true
+				summary.TotalMissedCheckins++
+			}
+		}
+	}
+
+	for i := 0; i < len(sorted)-1; i++ {
+		markMissedRange(sorted[i].ReceivedAtMs, sorted[i+1].ReceivedAtMs)
+	}
+	lastMs := sorted[len(sorted)-1].ReceivedAtMs
+	if lastMs < horizonMs {
+		markMissedRange(lastMs, horizonMs)
+	}
+}
+
+// AttachTamperEvents places audit and integrity events into matching timeline buckets.
+func AttachTamperEvents(summary *TimelineSummary, events []model.TamperEvent) {
+	if summary == nil {
+		return
+	}
+	if summary.TamperEvents == nil {
+		summary.TamperEvents = []model.TamperEvent{}
+	}
+	if len(summary.Buckets) == 0 || len(events) == 0 {
+		return
+	}
+	bucketMs := int64(summary.BucketMinutes) * msPerMinute
+	if bucketMs <= 0 {
+		bucketMs = 5 * msPerMinute
+	}
+	inWindow := make([]model.TamperEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.TimestampMs < summary.WindowStartMs || ev.TimestampMs >= summary.WindowEndMs {
+			continue
+		}
+		inWindow = append(inWindow, ev)
+		idx := int((ev.TimestampMs - summary.WindowStartMs) / bucketMs)
+		if idx >= 0 && idx < len(summary.Buckets) {
+			summary.Buckets[idx].TamperEvents = append(summary.Buckets[idx].TamperEvents, ev)
+		}
+	}
+	summary.TamperEvents = inWindow
+	summary.TotalTamperEvents = len(inWindow)
 }
 
 // AttachHotspot distributes merged hotspot sessions across timeline buckets and computes total hotspot duration.

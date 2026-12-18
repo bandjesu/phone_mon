@@ -215,6 +215,71 @@ func TestSeparatePingsAndReportTimeIntegrity(t *testing.T) {
 		!bytes.Contains(tlRec.Body.Bytes(), []byte(`"media_artist":"Science Podcast"`)) {
 		t.Fatalf("expected media_title and media_artist in timeline response, got: %s", tlRec.Body.String())
 	}
+	if !bytes.Contains(tlRec.Body.Bytes(), []byte(`"tamper_events"`)) {
+		t.Fatalf("expected tamper_events in timeline response, got: %s", tlRec.Body.String())
+	}
+
+	// 8. Missed check-in detection in timeline (30m gap with 15m interval + 5m leeway -> 1 missed).
+	nowMs += 30 * 60 * 1000
+	ping2 := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=kid-time", nil)
+	ping2.Header.Set("X-Client-Cert-CN", "kid-cn")
+	ping2Rec := httptest.NewRecorder()
+	h.ServeHTTP(ping2Rec, ping2)
+	if ping2Rec.Code != http.StatusOK {
+		t.Fatalf("second ping failed: %d", ping2Rec.Code)
+	}
+	tlMissedReq := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=kid-time&start_ms="+strconv.FormatInt(nowMs-60*60*1000, 10)+"&end_ms="+strconv.FormatInt(nowMs+10*60*1000, 10)+"&bucket_minutes=5",
+		nil,
+	)
+	tlMissedRec := httptest.NewRecorder()
+	h.ServeHTTP(tlMissedRec, tlMissedReq)
+	if tlMissedRec.Code != http.StatusOK {
+		t.Fatalf("missed timeline query failed: %d %s", tlMissedRec.Code, tlMissedRec.Body.String())
+	}
+	if !bytes.Contains(tlMissedRec.Body.Bytes(), []byte(`"missed_checkin":true`)) {
+		t.Fatalf("expected missed_checkin in timeline response, got: %s", tlMissedRec.Body.String())
+	}
+
+	// 9. Rename device and verify custom label persists across a subsequent report.
+	renReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/devices/rename",
+		bytes.NewReader([]byte(`{"device_id":"kid-time","device_label":"Alex Custom Name"}`)),
+	)
+	renReq.Header.Set("Content-Type", "application/json")
+	renRec := httptest.NewRecorder()
+	h.ServeHTTP(renRec, renReq)
+	if renRec.Code != http.StatusOK {
+		t.Fatalf("rename device failed: %d %s", renRec.Code, renRec.Body.String())
+	}
+	if rec := postReport(model.ReportBatch{
+		BatchID:     "b-after-rename",
+		DeviceID:    "kid-time",
+		DeviceLabel: "Old Phone Label",
+		SentAtMs:    nowMs,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("report after rename failed: %d %s", rec.Code, rec.Body.String())
+	}
+	devListRec := httptest.NewRecorder()
+	h.ServeHTTP(devListRec, httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil))
+	if !bytes.Contains(devListRec.Body.Bytes(), []byte(`"Alex Custom Name"`)) {
+		t.Fatalf("expected renamed label to persist, got: %s", devListRec.Body.String())
+	}
+
+	// 10. Delete device removes it and returns 404 on second delete.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/devices?device_id=kid-time", nil)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete device failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	delAgainRec := httptest.NewRecorder()
+	h.ServeHTTP(delAgainRec, httptest.NewRequest(http.MethodDelete, "/api/v1/devices?device_id=kid-time", nil))
+	if delAgainRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing device, got %d", delAgainRec.Code)
+	}
 }
 
 func TestUnauthenticatedReportDoesNotLogClockDriftOrFutureData(t *testing.T) {

@@ -75,6 +75,10 @@ type Store interface {
 	RevokeDevicePairing(ctx context.Context, deviceID string) error
 	RecordTamperEvent(ctx context.Context, deviceID, eventType, details string, nowMs int64) error
 	ListTamperEvents(ctx context.Context, limit int) ([]model.TamperEvent, error)
+	QueryTamperEvents(ctx context.Context, deviceID string, startMs, endMs int64) ([]model.TamperEvent, error)
+	QueryProfileTamperEvents(ctx context.Context, profileID string, startMs, endMs int64) ([]model.TamperEvent, error)
+	RenameDevice(ctx context.Context, deviceID, deviceLabel string) error
+	DeleteDevice(ctx context.Context, deviceID string) error
 	GetOrCreateServerKey(
 		ctx context.Context,
 		keyID string,
@@ -640,7 +644,7 @@ func (s *SQLiteStore) saveBatchInternal(
 		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms, last_reported_point_ms)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
-			device_label = excluded.device_label,
+			device_label = CASE WHEN devices.device_label = '' OR devices.device_label = devices.device_id THEN excluded.device_label ELSE devices.device_label END,
 			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
 			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms),
 			last_reported_point_ms = MAX(devices.last_reported_point_ms, excluded.last_reported_point_ms)`,
@@ -2117,6 +2121,150 @@ func scanHotspots(rows *sql.Rows) ([]model.HotspotSession, error) {
 		return nil, fmt.Errorf("iterate hotspot sessions: %w", err)
 	}
 	return out, nil
+}
+
+// QueryTamperEvents loads tamper and audit events for deviceID within [startMs, endMs).
+func (s *SQLiteStore) QueryTamperEvents(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (events []model.TamperEvent, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, device_id, timestamp_ms, event_type, details
+		 FROM tamper_events
+		 WHERE device_id = ? AND timestamp_ms >= ? AND timestamp_ms < ?
+		 ORDER BY timestamp_ms ASC, id ASC`,
+		deviceID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query tamper events: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close tamper event rows: %w", closeErr)
+		}
+	}()
+	return scanTamperEvents(rows)
+}
+
+// QueryProfileTamperEvents loads tamper and audit events for all devices in profileID within [startMs, endMs).
+func (s *SQLiteStore) QueryProfileTamperEvents(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (events []model.TamperEvent, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT t.id, t.device_id, t.timestamp_ms, t.event_type, t.details
+		 FROM tamper_events t
+		 INNER JOIN devices d ON d.device_id = t.device_id
+		 WHERE d.profile_id = ? AND t.timestamp_ms >= ? AND t.timestamp_ms < ?
+		 ORDER BY t.timestamp_ms ASC, t.id ASC`,
+		profileID, startMs, endMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile tamper events: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile tamper event rows: %w", closeErr)
+		}
+	}()
+	return scanTamperEvents(rows)
+}
+
+func scanTamperEvents(rows *sql.Rows) ([]model.TamperEvent, error) {
+	events := []model.TamperEvent{}
+	for rows.Next() {
+		var ev model.TamperEvent
+		if err := rows.Scan(&ev.ID, &ev.DeviceID, &ev.TimestampMs, &ev.EventType, &ev.Details); err != nil {
+			return nil, fmt.Errorf("scan tamper event: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tamper events: %w", err)
+	}
+	return events, nil
+}
+
+// RenameDevice updates the display label for an existing device.
+func (s *SQLiteStore) RenameDevice(ctx context.Context, deviceID, deviceLabel string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE devices SET device_label = ? WHERE device_id = ?`,
+		deviceLabel, deviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("rename device: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read renamed device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteDevice deletes a device, its pairing key, and all stored telemetry atomically.
+func (s *SQLiteStore) DeleteDevice(ctx context.Context, deviceID string) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete device tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback delete device tx: %w", rbErr)
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return fmt.Errorf("delete device: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read deleted device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	tables := []string{
+		"app_sessions",
+		"pip_sessions",
+		"media_sessions",
+		"hotspot_sessions",
+		"heartbeats",
+		"server_checkins",
+		"batches",
+		"device_keys",
+		"tamper_events",
+	}
+	for _, table := range tables {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE device_id = ?`, deviceID); err != nil {
+			return fmt.Errorf("delete device rows from %s: %w", table, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete device tx: %w", err)
+	}
+	return nil
 }
 
 // GetOrCreateServerKey loads an existing persistent server signing key or creates and stores one.
