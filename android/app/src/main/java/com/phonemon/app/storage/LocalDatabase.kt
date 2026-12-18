@@ -480,6 +480,81 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
+    fun getAppSessionsInRange(startMs: Long, endMs: Long): List<AppSessionRecord> {
+        val out = mutableListOf<AppSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE end_ms > ? AND start_ms < ? ORDER BY start_ms ASC",
+            arrayOf(startMs.toString(), endMs.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    AppSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        category = c.getString(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun getPipSessionsInRange(startMs: Long, endMs: Long): List<PipSessionRecord> {
+        val out = mutableListOf<PipSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE end_ms > ? AND start_ms < ? ORDER BY start_ms ASC",
+            arrayOf(startMs.toString(), endMs.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    PipSessionRecord(
+                        id = c.getString(0),
+                        pipPackage = c.getString(1),
+                        pipAppLabel = c.getString(2),
+                        underPackage = c.getString(3),
+                        underAppLabel = c.getString(4),
+                        startMs = c.getLong(5),
+                        endMs = c.getLong(6),
+                        source = c.getString(7)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    /**
+     * Queries locked-screen media intervals for the local activity view without loading titles or artists.
+     */
+    @Synchronized
+    fun getLockedMediaSessionsInRange(startMs: Long, endMs: Long): List<MediaSessionRecord> {
+        val out = mutableListOf<MediaSessionRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output FROM media_sessions WHERE screen_state = 'locked' AND end_ms > ? AND start_ms < ? ORDER BY start_ms ASC",
+            arrayOf(startMs.toString(), endMs.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    MediaSessionRecord(
+                        id = c.getString(0),
+                        packageName = c.getString(1),
+                        appLabel = c.getString(2),
+                        startMs = c.getLong(3),
+                        endMs = c.getLong(4),
+                        screenState = c.getString(5),
+                        audioOutput = c.getString(6)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
     fun pendingCount(): Int {
         var total = 0
         for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions", "heartbeats")) {

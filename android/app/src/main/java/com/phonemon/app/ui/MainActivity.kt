@@ -7,21 +7,26 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.R
+import com.phonemon.app.core.LocalActivityAggregator
 import com.phonemon.app.security.ClientCertStore
 import com.phonemon.app.security.PairingQrParser
 import com.phonemon.app.security.UnlockQrVerifier
@@ -33,12 +38,29 @@ import com.phonemon.app.sync.SyncRunner
 import com.phonemon.app.sync.SyncScheduler
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private lateinit var config: AppConfig
     private lateinit var certStore: ClientCertStore
     private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private lateinit var activityScrollView: ScrollView
+    private lateinit var settingsScrollView: ScrollView
+    private lateinit var bottomNav: BottomNavigationView
+    private lateinit var btnPrevDay: MaterialButton
+    private lateinit var btnNextDay: MaterialButton
+    private lateinit var txtActivityDate: TextView
+    private lateinit var txtTotalScreen: TextView
+    private lateinit var txtTotalForeground: TextView
+    private lateinit var txtTotalPip: TextView
+    private lateinit var txtTotalLockedMedia: TextView
+    private lateinit var activityTimelineView: ActivityTimelineView
+    private lateinit var appTotalsContainer: LinearLayout
 
     private lateinit var txtStatusSummary: TextView
     private lateinit var txtCertStatus: TextView
@@ -70,6 +92,7 @@ class MainActivity : AppCompatActivity() {
 
     private var unlockedUntilMs: Long = 0L
     private var networkBusy: Boolean = false
+    private var selectedDayOffset: Int = 0 // 0 = Today, -6 = 6 days ago (7 days total)
 
     private val pickP12 = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importP12(uri)
@@ -149,26 +172,56 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val rootScroll = findViewById<ScrollView>(R.id.rootScrollView)
-        val basePaddingLeft = rootScroll.paddingLeft
-        val basePaddingTop = rootScroll.paddingTop
-        val basePaddingRight = rootScroll.paddingRight
-        val basePaddingBottom = rootScroll.paddingBottom
-        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { view, insets ->
+        val mainRoot = findViewById<LinearLayout>(R.id.mainRootContainer)
+        ViewCompat.setOnApplyWindowInsetsListener(mainRoot) { view, insets ->
             val barsAndIme = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
             )
-            view.setPadding(
-                basePaddingLeft + barsAndIme.left,
-                basePaddingTop + barsAndIme.top,
-                basePaddingRight + barsAndIme.right,
-                basePaddingBottom + barsAndIme.bottom
-            )
+            view.setPadding(barsAndIme.left, barsAndIme.top, barsAndIme.right, barsAndIme.bottom)
             insets
         }
 
         config = AppConfig(this)
         certStore = ClientCertStore(this)
+
+        activityScrollView = findViewById(R.id.activityScrollView)
+        settingsScrollView = findViewById(R.id.rootScrollView)
+        bottomNav = findViewById(R.id.bottomNav)
+        btnPrevDay = findViewById(R.id.btnPrevDay)
+        btnNextDay = findViewById(R.id.btnNextDay)
+        txtActivityDate = findViewById(R.id.txtActivityDate)
+        txtTotalScreen = findViewById(R.id.txtTotalScreen)
+        txtTotalForeground = findViewById(R.id.txtTotalForeground)
+        txtTotalPip = findViewById(R.id.txtTotalPip)
+        txtTotalLockedMedia = findViewById(R.id.txtTotalLockedMedia)
+        activityTimelineView = findViewById(R.id.activityTimelineView)
+        appTotalsContainer = findViewById(R.id.appTotalsContainer)
+
+        btnPrevDay.setOnClickListener {
+            if (selectedDayOffset > -(MAX_HISTORY_DAYS - 1)) {
+                selectedDayOffset -= 1
+                loadActivityForSelectedDay()
+            }
+        }
+        btnNextDay.setOnClickListener {
+            if (selectedDayOffset < 0) {
+                selectedDayOffset += 1
+                loadActivityForSelectedDay()
+            }
+        }
+        bottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_activity -> {
+                    showTab(showActivity = true)
+                    true
+                }
+                R.id.nav_settings -> {
+                    showTab(showActivity = false)
+                    true
+                }
+                else -> false
+            }
+        }
 
         txtStatusSummary = findViewById(R.id.txtStatusSummary)
         txtCertStatus = findViewById(R.id.txtCertStatus)
@@ -340,13 +393,125 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        val initialTab = if (config.isPaired) R.id.nav_activity else R.id.nav_settings
+        bottomNav.selectedItemId = initialTab
+        showTab(showActivity = (initialTab == R.id.nav_activity))
     }
 
     override fun onResume() {
         super.onResume()
         applyLockUiState()
         refreshStatus()
+        if (activityScrollView.visibility == View.VISIBLE) {
+            loadActivityForSelectedDay()
+        }
     }
+
+    private fun showTab(showActivity: Boolean) {
+        activityScrollView.visibility = if (showActivity) View.VISIBLE else View.GONE
+        settingsScrollView.visibility = if (showActivity) View.GONE else View.VISIBLE
+        if (showActivity) {
+            loadActivityForSelectedDay()
+        } else {
+            applyLockUiState()
+            refreshStatus()
+        }
+    }
+
+    private fun loadActivityForSelectedDay() {
+        val offset = selectedDayOffset.coerceIn(-(MAX_HISTORY_DAYS - 1), 0)
+        selectedDayOffset = offset
+        btnPrevDay.isEnabled = offset > -(MAX_HISTORY_DAYS - 1)
+        btnNextDay.isEnabled = offset < 0
+
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, offset)
+        }
+        val dayStartMs = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, 1)
+        val dayEndMs = cal.timeInMillis
+
+        val dateFmt = SimpleDateFormat("EEE, MMM d", Locale.getDefault())
+        val dayLabel = when (offset) {
+            0 -> "Today (${dateFmt.format(Date(dayStartMs))})"
+            -1 -> "Yesterday (${dateFmt.format(Date(dayStartMs))})"
+            else -> dateFmt.format(Date(dayStartMs))
+        }
+        txtActivityDate.text = dayLabel
+
+        val appContext = applicationContext
+        ioExecutor.execute {
+            if (offset == 0) {
+                try {
+                    SyncRunner.collectUsageEvents(appContext)
+                } catch (_: Exception) {
+                    // Display already stored local data if live usage collection fails.
+                }
+            }
+            val db = (appContext as PhoneMonApp).database
+            val apps = db.getAppSessionsInRange(dayStartMs, dayEndMs)
+            val pips = db.getPipSessionsInRange(dayStartMs, dayEndMs)
+            val lockedMedia = db.getLockedMediaSessionsInRange(dayStartMs, dayEndMs)
+            val summary = LocalActivityAggregator.summarizeDay(
+                dayStartMs = dayStartMs,
+                dayEndMs = dayEndMs,
+                appSessions = apps,
+                pipSessions = pips,
+                lockedMediaSessions = lockedMedia
+            )
+            runIfActive {
+                if (selectedDayOffset != offset) return@runIfActive
+                txtTotalScreen.text = LocalActivityAggregator.formatDuration(summary.totalScreenMs)
+                txtTotalForeground.text = LocalActivityAggregator.formatDuration(summary.totalForegroundMs)
+                txtTotalPip.text = LocalActivityAggregator.formatDuration(summary.totalPipMs)
+                txtTotalLockedMedia.text = LocalActivityAggregator.formatDuration(summary.totalLockedMediaMs)
+                activityTimelineView.setBuckets(summary.buckets)
+                renderAppTotalsList(summary.appTotals)
+            }
+        }
+    }
+
+    private fun renderAppTotalsList(items: List<LocalActivityAggregator.AppTotal>) {
+        appTotalsContainer.removeAllViews()
+        if (items.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "No app activity recorded for this day."
+                textSize = 13f
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            appTotalsContainer.addView(empty)
+            return
+        }
+        for (item in items) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            val nameView = TextView(this).apply {
+                text = item.appLabel
+                textSize = 14f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val durView = TextView(this).apply {
+                text = LocalActivityAggregator.formatDuration(item.durationMs)
+                textSize = 14f
+                setPadding(dp(12), 0, 0, 0)
+            }
+            row.addView(nameView)
+            row.addView(durView)
+            appTotalsContainer.addView(row)
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
         unlockedUntilMs = 0L
@@ -595,5 +760,6 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val MAX_IMPORT_BYTES = 256 * 1024
         private const val UNLOCK_SESSION_MS = 10L * 60L * 1000L
+        private const val MAX_HISTORY_DAYS = 7
     }
 }
