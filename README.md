@@ -74,7 +74,11 @@ With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves eleven ro
 
 ## Build and install the server
 
-Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), and optional `openssl` (only needed if you run `deploy/generate-certs.sh`).
+Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`).
+
+Server containerization, reverse proxy routing, and mTLS deployment are managed in the [neoautomata/podman](https://github.com/neoautomata/podman) repository (`stacks/pm`).
+
+To build and install the binary locally for development or manual testing:
 
 1. Run the installer script (runs Go tests and installs `phonemon-server` to `$PHONEMON_INSTALL_DIR`, default `$HOME/.local/bin`):
 
@@ -82,24 +86,7 @@ Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`), and opt
    ./install.sh
    ```
 
-1. **Optional (skip if your reverse proxy already has an mTLS CA and client `.p12` certificate):** Generate a private CA and a `.p12` client certificate for each phone:
-
-   ```bash
-   ./deploy/generate-certs.sh kid-phone-1 ./certs
-   ```
-
-   `client-cn` (default `kid-phone-1`) must start with an alphanumeric character (`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`).
-   The script fails closed if only one of `phonemon-ca.key` or `phonemon-ca.crt` exists.
-   PhoneMon generates the per-device ECDSA P-256 signing key automatically in Android Keystore during pairing, so no other manual certificates are necessary.
-
-1. **Optional:** If you generated a new CA in Step 2, copy `certs/phonemon-ca.crt` to your reverse proxy. Otherwise, use your existing reverse proxy CA and client `.p12` bundle.
-
-1. Configure Nginx using [deploy/nginx-phonemon.conf](deploy/nginx-phonemon.conf) or Caddy using [deploy/Caddyfile](deploy/Caddyfile).
-
-   - **Nginx**: Sets `ssl_verify_client optional`, rejects `$ssl_client_verify != SUCCESS` with `403` on `/ingest/v1/`, forwards `$ssl_client_s_dn` in `X-Client-Cert-CN`, and limits `/` to private LAN subnets.
-   - **Caddy**: Configures `client_auth` with `mode verify_if_given`, rejects empty `{tls_client_subject}` with `403` on `/ingest/v1/*`, forwards `{tls_client_subject}` in `X-Client-Cert-CN`, and allows `remote_ip private_ranges` on `/` and `/api/v1/*`.
-
-1. Start the server:
+1. Start the server behind your mTLS reverse proxy:
 
    ```bash
    ~/.local/bin/phonemon-server \
