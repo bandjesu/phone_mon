@@ -731,3 +731,51 @@ func TestAttachHealthAllDisabledPermissionsAndTamperBoundaries(t *testing.T) {
 		t.Fatalf("unexpected Buckets[2].TamperEvents: %+v", summary.Buckets[2].TamperEvents)
 	}
 }
+
+func TestBuildTimelineMediaSessionsAndTitles(t *testing.T) {
+	base := int64(1_700_000_000_000)
+	minMs := int64(60 * 1000)
+	media := []model.MediaSession{
+		{
+			ID:          "m1",
+			PackageName: "com.google.android.youtube",
+			AppLabel:    "YouTube",
+			StartMs:     base,
+			EndMs:       base + 4*minMs,
+			ScreenState: "unlocked",
+			AudioOutput: "speaker",
+			MediaTitle:  "Science Documentary",
+			MediaArtist: "Channel One",
+		},
+		{
+			ID:          "m2",
+			PackageName: "com.spotify.music",
+			AppLabel:    "Spotify",
+			StartMs:     base + 5*minMs,
+			EndMs:       base + 10*minMs,
+			ScreenState: "locked",
+			AudioOutput: "bluetooth",
+			MediaTitle:  "Episode 42",
+			MediaArtist: "History Cast",
+		},
+	}
+
+	summary := BuildTimeline(base, base+15*minMs, 5, nil, nil, media)
+	if len(summary.MediaSessions) != 2 {
+		t.Fatalf("len(MediaSessions) = %d, want 2", len(summary.MediaSessions))
+	}
+	if len(summary.LockedSessions) != 1 || summary.LockedSessions[0].ID != "m2" {
+		t.Fatalf("unexpected LockedSessions: %+v", summary.LockedSessions)
+	}
+	if summary.TotalLockedMediaMs != 5*minMs {
+		t.Fatalf("TotalLockedMediaMs = %d, want %d", summary.TotalLockedMediaMs, 5*minMs)
+	}
+	wantB0 := "YouTube: Science Documentary — Channel One"
+	if len(summary.Buckets[0].MediaTitles) != 1 || summary.Buckets[0].MediaTitles[0] != wantB0 {
+		t.Fatalf("Buckets[0].MediaTitles = %v, want [%q]", summary.Buckets[0].MediaTitles, wantB0)
+	}
+	wantB1 := "Spotify: Episode 42 — History Cast"
+	if len(summary.Buckets[1].MediaTitles) != 1 || summary.Buckets[1].MediaTitles[0] != wantB1 {
+		t.Fatalf("Buckets[1].MediaTitles = %v, want [%q]", summary.Buckets[1].MediaTitles, wantB1)
+	}
+}

@@ -39,6 +39,7 @@ type Bucket struct {
 	Apps                map[string]int64    `json:"apps,omitempty"`
 	PipApps             map[string]int64    `json:"pip_apps,omitempty"`
 	LockedApps          map[string]int64    `json:"locked_apps,omitempty"`
+	MediaTitles         []string            `json:"media_titles,omitempty"`
 }
 
 // AppTotal holds total duration for one application across the queried window.
@@ -88,6 +89,7 @@ type TimelineSummary struct {
 	LockedMediaTotals   []LockedMediaTotal     `json:"locked_media_totals"`
 	PipSessions         []model.PipSession     `json:"pip_sessions"`
 	LockedSessions      []model.MediaSession   `json:"locked_media_sessions"`
+	MediaSessions       []model.MediaSession   `json:"media_sessions"`
 	HotspotSessions     []model.HotspotSession `json:"hotspot_sessions"`
 	TamperEvents        []model.TamperEvent    `json:"tamper_events"`
 }
@@ -260,16 +262,28 @@ func BuildTimeline(
 	lockedByPkg := make(map[string][]interval)
 	lockedByKey := make(map[mediaKey][]interval)
 	var clippedLocked []model.MediaSession
+	var clippedMedia []model.MediaSession
 
 	for _, s := range mediaSessions {
 		if s.AppLabel != "" {
 			labels[s.PackageName] = s.AppLabel
 		}
-		if s.ScreenState != "locked" {
-			continue
-		}
 		clippedStart, clippedEnd, ok := clip(s.StartMs, s.EndMs, windowStartMs, windowEndMs)
 		if !ok {
+			continue
+		}
+		copySession := s
+		copySession.StartMs = clippedStart
+		copySession.EndMs = clippedEnd
+		clippedMedia = append(clippedMedia, copySession)
+
+		if titleEntry := formatMediaTitleEntry(labels, s); titleEntry != "" {
+			distribute(buckets, windowStartMs, bucketMs, clippedStart, clippedEnd, func(b *Bucket, _ int64) {
+				b.MediaTitles = appendUniqueString(b.MediaTitles, titleEntry)
+			})
+		}
+
+		if s.ScreenState != "locked" {
 			continue
 		}
 		iv := interval{start: clippedStart, end: clippedEnd}
@@ -277,10 +291,6 @@ func BuildTimeline(
 		lockedByPkg[s.PackageName] = append(lockedByPkg[s.PackageName], iv)
 		key := mediaKey{pkg: s.PackageName, output: s.AudioOutput}
 		lockedByKey[key] = append(lockedByKey[key], iv)
-
-		copySession := s
-		copySession.StartMs = clippedStart
-		copySession.EndMs = clippedEnd
 		clippedLocked = append(clippedLocked, copySession)
 	}
 
@@ -373,6 +383,9 @@ func BuildTimeline(
 	if clippedLocked == nil {
 		clippedLocked = []model.MediaSession{}
 	}
+	if clippedMedia == nil {
+		clippedMedia = []model.MediaSession{}
+	}
 
 	return TimelineSummary{
 		WindowStartMs:      windowStartMs,
@@ -388,6 +401,7 @@ func BuildTimeline(
 		LockedMediaTotals:  lockedTotals,
 		PipSessions:        clippedPip,
 		LockedSessions:     clippedLocked,
+		MediaSessions:      clippedMedia,
 		HotspotSessions:    []model.HotspotSession{},
 	}
 }
@@ -403,8 +417,40 @@ func emptySummary(windowStartMs, windowEndMs int64, bucketMinutes int) TimelineS
 		LockedMediaTotals: []LockedMediaTotal{},
 		PipSessions:       []model.PipSession{},
 		LockedSessions:    []model.MediaSession{},
+		MediaSessions:     []model.MediaSession{},
 		HotspotSessions:   []model.HotspotSession{},
 	}
+}
+
+func formatMediaTitleEntry(labels map[string]string, s model.MediaSession) string {
+	if s.MediaTitle == "" && s.MediaArtist == "" {
+		return ""
+	}
+	appName := s.AppLabel
+	if appName == "" {
+		appName = labelOrPkg(labels, s.PackageName)
+	}
+	track := s.MediaTitle
+	if s.MediaArtist != "" {
+		if track != "" {
+			track += " — " + s.MediaArtist
+		} else {
+			track = s.MediaArtist
+		}
+	}
+	if appName == "" {
+		return track
+	}
+	return appName + ": " + track
+}
+
+func appendUniqueString(slice []string, item string) []string {
+	for _, existing := range slice {
+		if existing == item {
+			return slice
+		}
+	}
+	return append(slice, item)
 }
 
 func mergeIntervals(in []interval) []interval {

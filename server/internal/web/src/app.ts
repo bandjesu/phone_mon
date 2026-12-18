@@ -57,6 +57,7 @@ interface TimelineBucket {
   apps?: Record<string, number>;
   pip_apps?: Record<string, number>;
   locked_apps?: Record<string, number>;
+  media_titles?: string[];
 }
 
 interface AppTotal {
@@ -127,6 +128,7 @@ interface TimelineSummary {
   locked_media_totals?: LockedMediaTotal[];
   pip_sessions?: PipSession[];
   locked_media_sessions?: MediaSession[];
+  media_sessions?: MediaSession[];
   hotspot_sessions?: HotspotSession[];
   tamper_events?: TamperEvent[];
 }
@@ -1419,6 +1421,7 @@ function renderSummary(data: TimelineSummary): void {
         .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
       const lockedList = Object.entries(b.locked_apps ?? {})
         .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+      const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(', ');
       const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
       const tamperList = (b.tamper_events ?? [])
         .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
@@ -1450,7 +1453,8 @@ function renderSummary(data: TimelineSummary): void {
         (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
         (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
         (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
-        (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '');
+        (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '') +
+        (mediaTitleList ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span class="mono">${mediaTitleList}</span></div>` : '');
     }
   };
 
@@ -1613,6 +1617,25 @@ function renderSummary(data: TimelineSummary): void {
     escapeHtml(r.desc),
     fmtDuration(r.end - r.start)
   ]);
+
+  const allMedia = (data.media_sessions ?? data.locked_media_sessions ?? [])
+    .slice()
+    .sort((a, b) => b.start_ms - a.start_ms)
+    .slice(0, 60);
+  renderTable('mediaSessionsWrap', allMedia, ['Time', 'App', 'Title / Artist', 'State / Output', 'Duration'], (s) => {
+    const trackParts = [s.media_title, s.media_artist].filter((p): p is string => Boolean(p));
+    const trackText = trackParts.length > 0 ? escapeHtml(trackParts.join(' — ')) : '<span class="section-hint">—</span>';
+    const isLocked = s.screen_state === 'locked';
+    const statePill = `<span class="pill ${isLocked ? 'stale' : 'ok'}">${isLocked ? 'Locked' : 'Unlocked'}</span>`;
+    const outputLabel = s.audio_output ? ` <span class="mono">${escapeHtml(s.audio_output)}</span>` : '';
+    return [
+      `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+      `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`,
+      trackText,
+      `${statePill}${outputLabel}`,
+      `<span class="col-dur">${fmtDuration(s.end_ms - s.start_ms)}</span>`
+    ];
+  });
 
   const hotspots = (data.hotspot_sessions ?? []).slice().sort((a, b) => b.start_ms - a.start_ms);
   renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
