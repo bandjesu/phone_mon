@@ -19,6 +19,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
@@ -178,15 +179,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Own system bar and IME insets explicitly so adjustResize does not double-pad
+        // mainRootContainer and squash the bottom navigation bar to the top of the screen.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
         val mainRoot = findViewById<LinearLayout>(R.id.mainRootContainer)
+        bottomNav = findViewById(R.id.bottomNav)
         ViewCompat.setOnApplyWindowInsetsListener(mainRoot) { view, insets ->
-            val barsAndIme = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
-            )
-            view.setPadding(barsAndIme.left, barsAndIme.top, barsAndIme.right, barsAndIme.bottom)
-            insets
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            bottomNav.visibility = if (imeVisible) View.GONE else View.VISIBLE
+            val bottomInset = maxOf(sysBars.bottom, ime.bottom)
+            view.setPadding(sysBars.left, sysBars.top, sysBars.right, bottomInset)
+            WindowInsetsCompat.CONSUMED
         }
 
         config = AppConfig(this)
@@ -194,7 +201,6 @@ class MainActivity : AppCompatActivity() {
 
         activityScrollView = findViewById(R.id.activityScrollView)
         settingsScrollView = findViewById(R.id.rootScrollView)
-        bottomNav = findViewById(R.id.bottomNav)
         btnPrevDay = findViewById(R.id.btnPrevDay)
         btnNextDay = findViewById(R.id.btnNextDay)
         txtActivityDate = findViewById(R.id.txtActivityDate)
