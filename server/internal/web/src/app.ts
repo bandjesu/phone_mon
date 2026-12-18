@@ -1168,11 +1168,16 @@ function scheduleAutoRefresh(rawMinutes: number): void {
 
 dateInput.value = todayLocalISO();
 if (pairIngestUrlInput) {
+  let savedUrl = '';
   try {
-    const savedUrl = localStorage.getItem('phonemon_pair_ingest_url');
-    if (savedUrl) pairIngestUrlInput.value = savedUrl;
+    savedUrl = (localStorage.getItem('phonemon_pair_ingest_url') ?? '').trim();
   } catch {
     // Ignore storage errors in restricted browsers.
+  }
+  if (savedUrl) {
+    pairIngestUrlInput.value = savedUrl;
+  } else if (window.location.host) {
+    pairIngestUrlInput.value = `https://${window.location.host}/ingest/v1`;
   }
 }
 if (autoRefreshSelect) {
