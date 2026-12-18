@@ -59,6 +59,26 @@ function writePref(key, value) {
         // Ignore storage errors in restricted browsers.
     }
 }
+function removePref(key) {
+    try {
+        localStorage.removeItem(key);
+    }
+    catch {
+        // Ignore storage errors in restricted browsers.
+    }
+}
+function defaultIngestUrl() {
+    return window.location.host ? `https://${window.location.host}/ingest/v1` : '';
+}
+function persistPairIngestUrl(rawUrl) {
+    const cleaned = rawUrl.trim().replace(/\/+$/, '');
+    const defUrl = defaultIngestUrl();
+    if (!cleaned || (defUrl && cleaned.toLowerCase() === defUrl.toLowerCase())) {
+        removePref(PREF_PAIR_INGEST_URL);
+        return;
+    }
+    writePref(PREF_PAIR_INGEST_URL, cleaned);
+}
 function pad(n) {
     return String(n).padStart(2, '0');
 }
@@ -129,7 +149,11 @@ function shiftLocalISO(isoDate, deltaDays) {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 function syncDayNavButtons() {
-    nextDayBtn.disabled = dateInput.value >= todayLocalISO();
+    const today = todayLocalISO();
+    dateInput.max = today;
+    const atOrPastToday = dateInput.value >= today;
+    nextDayBtn.disabled = atOrPastToday;
+    nextDayBtn.title = atOrPastToday ? 'Already on today' : 'Next day';
 }
 const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -514,14 +538,7 @@ async function generatePairingToken() {
     const rawInterval = pairIntervalInput ? parseInt(pairIntervalInput.value, 10) : 15;
     const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440 ? rawInterval : 15;
     const wifiOnly = pairWifiOnlyInput ? Boolean(pairWifiOnlyInput.checked) : true;
-    if (ingestUrl) {
-        try {
-            localStorage.setItem('phonemon_pair_ingest_url', ingestUrl);
-        }
-        catch {
-            // Ignore storage errors in restricted browsers.
-        }
-    }
+    persistPairIngestUrl(ingestUrl);
     try {
         const res = await fetch('/api/v1/pairing/start', {
             method: 'POST',
@@ -1070,16 +1087,15 @@ if (savedBucket && Array.from(bucketSelect.options).some((o) => o.value === save
 }
 if (pairIngestUrlInput) {
     const savedUrl = readPref(PREF_PAIR_INGEST_URL);
-    if (savedUrl) {
+    const defUrl = defaultIngestUrl();
+    if (savedUrl && (!defUrl || savedUrl.toLowerCase() !== defUrl.toLowerCase())) {
         pairIngestUrlInput.value = savedUrl;
     }
-    else if (window.location.host) {
-        pairIngestUrlInput.value = `https://${window.location.host}/ingest/v1`;
+    else if (defUrl) {
+        pairIngestUrlInput.value = defUrl;
     }
     pairIngestUrlInput.addEventListener('change', () => {
-        const cleaned = pairIngestUrlInput.value.trim().replace(/\/+$/, '');
-        if (cleaned)
-            writePref(PREF_PAIR_INGEST_URL, cleaned);
+        persistPairIngestUrl(pairIngestUrlInput.value);
     });
 }
 if (pairIntervalInput) {

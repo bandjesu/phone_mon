@@ -125,9 +125,17 @@ button {
   font-weight: 600;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   border-color: var(--color-screen);
   background: var(--color-secondary);
+}
+
+button:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  color: var(--color-muted-fg);
+  border-color: var(--color-border-subtle);
+  background: rgba(15, 23, 42, 0.45);
 }
 
 .btn-primary {
