@@ -277,6 +277,18 @@
         const exactIdx = buckets.findIndex((b) => b.start_ms === target.boundaryMs);
         return exactIdx >= 0 ? exactIdx : 0;
     }
+    function getHoldRepeatTiming(kind, reducedMotion) {
+        if (kind === 'day') {
+            return {
+                initialDelayMs: 400,
+                repeatIntervalMs: reducedMotion ? 500 : 350
+            };
+        }
+        return {
+            initialDelayMs: 400,
+            repeatIntervalMs: reducedMotion ? 350 : 180
+        };
+    }
     function shouldPersistPairIngestUrl(rawUrl, defaultUrl) {
         const cleaned = rawUrl.trim().replace(/\/+$/, '');
         const cleanedDefault = defaultUrl.trim().replace(/\/+$/, '');
@@ -292,6 +304,7 @@
         isEmptyFutureBucket,
         canStepForwardPeriod,
         findContiguousBucketIndex,
+        getHoldRepeatTiming,
         escapeHtml,
         fmtDuration,
         fmtMinutes,

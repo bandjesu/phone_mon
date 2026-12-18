@@ -224,6 +224,7 @@ const {
   isEmptyFutureBucket,
   canStepForwardPeriod,
   findContiguousBucketIndex,
+  getHoldRepeatTiming,
   escapeHtml,
   fmtDuration,
   fmtIsoDateTime,
@@ -241,6 +242,158 @@ let directoryReqId = 0;
 let timelineAbort: AbortController | null = null;
 let autoRefreshTimer: number | null = null;
 let pendingPeriodNav: PeriodNavTarget | null = null;
+let activePeriodStepFn: ((dir: 'prev' | 'next') => 'stepped' | 'loading' | 'stopped') | null = null;
+let activePeriodHold: {
+  dir: 'prev' | 'next';
+  viaKeyboard: boolean;
+  waitingForLoad: boolean;
+  delayTimer: number | null;
+  intervalTimer: number | null;
+} | null = null;
+
+function prefersReducedMotion(): boolean {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function stopPeriodHold(): void {
+  if (!activePeriodHold) return;
+  if (activePeriodHold.delayTimer !== null) {
+    window.clearTimeout(activePeriodHold.delayTimer);
+  }
+  if (activePeriodHold.intervalTimer !== null) {
+    window.clearInterval(activePeriodHold.intervalTimer);
+  }
+  activePeriodHold = null;
+}
+
+function schedulePeriodHoldInterval(): void {
+  if (!activePeriodHold) return;
+  const timing = getHoldRepeatTiming('period', prefersReducedMotion());
+  activePeriodHold.intervalTimer = window.setInterval(() => {
+    if (!activePeriodHold || activePeriodHold.waitingForLoad || !activePeriodStepFn) {
+      return;
+    }
+    const outcome = activePeriodStepFn(activePeriodHold.dir);
+    if (outcome === 'stopped') {
+      stopPeriodHold();
+    } else if (outcome === 'loading') {
+      activePeriodHold.waitingForLoad = true;
+    }
+  }, timing.repeatIntervalMs);
+}
+
+function startPeriodHold(dir: 'prev' | 'next', viaKeyboard: boolean): void {
+  stopPeriodHold();
+  if (!activePeriodStepFn) return;
+  const firstOutcome = activePeriodStepFn(dir);
+  if (firstOutcome === 'stopped') {
+    return;
+  }
+  const timing = getHoldRepeatTiming('period', prefersReducedMotion());
+  activePeriodHold = {
+    dir,
+    viaKeyboard,
+    waitingForLoad: firstOutcome === 'loading',
+    delayTimer: null,
+    intervalTimer: null
+  };
+  activePeriodHold.delayTimer = window.setTimeout(() => {
+    if (!activePeriodHold) return;
+    activePeriodHold.delayTimer = null;
+    if (!activePeriodHold.waitingForLoad && activePeriodStepFn) {
+      const nextOutcome = activePeriodStepFn(activePeriodHold.dir);
+      if (nextOutcome === 'stopped') {
+        stopPeriodHold();
+        return;
+      }
+      if (nextOutcome === 'loading') {
+        activePeriodHold.waitingForLoad = true;
+      }
+    }
+    schedulePeriodHoldInterval();
+  }, timing.initialDelayMs);
+}
+
+window.addEventListener('pointerup', stopPeriodHold);
+window.addEventListener('pointercancel', stopPeriodHold);
+window.addEventListener('blur', stopPeriodHold);
+window.addEventListener('keyup', (ev: KeyboardEvent) => {
+  if (activePeriodHold?.viaKeyboard && (ev.key === 'Enter' || ev.key === ' ')) {
+    stopPeriodHold();
+  }
+});
+
+function bindDayHoldButton(button: HTMLButtonElement, stepFn: () => boolean): void {
+  let delayTimer: number | null = null;
+  let intervalTimer: number | null = null;
+  let suppressNextClick = false;
+  let keyboardHeld = false;
+
+  const stop = (): void => {
+    if (delayTimer !== null) {
+      window.clearTimeout(delayTimer);
+      delayTimer = null;
+    }
+    if (intervalTimer !== null) {
+      window.clearInterval(intervalTimer);
+      intervalTimer = null;
+    }
+    keyboardHeld = false;
+  };
+
+  const start = (): void => {
+    stop();
+    if (button.disabled || !stepFn()) {
+      return;
+    }
+    const timing = getHoldRepeatTiming('day', prefersReducedMotion());
+    delayTimer = window.setTimeout(() => {
+      delayTimer = null;
+      if (button.disabled || !stepFn()) {
+        stop();
+        return;
+      }
+      intervalTimer = window.setInterval(() => {
+        if (button.disabled || !stepFn()) {
+          stop();
+        }
+      }, timing.repeatIntervalMs);
+    }, timing.initialDelayMs);
+  };
+
+  button.addEventListener('pointerdown', (ev: PointerEvent) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (button.disabled) return;
+    suppressNextClick = true;
+    start();
+  });
+  button.addEventListener('pointerleave', stop);
+  button.addEventListener('click', () => {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    if (!button.disabled) {
+      stepFn();
+    }
+  });
+  button.addEventListener('keydown', (ev: KeyboardEvent) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    ev.preventDefault();
+    if (ev.repeat || keyboardHeld) return;
+    keyboardHeld = true;
+    start();
+  });
+  button.addEventListener('keyup', (ev: KeyboardEvent) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      stop();
+    }
+  });
+  button.addEventListener('blur', stop);
+  window.addEventListener('pointerup', stop);
+  window.addEventListener('pointercancel', stop);
+  window.addEventListener('blur', stop);
+}
 
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
 const MIN_AUTO_REFRESH_MIN = 5;
@@ -1092,6 +1245,142 @@ function renderSummary(data: TimelineSummary): void {
 
   const barCols: HTMLElement[] = [];
   let selectedIdx = -1;
+  const detailRefs: {
+    prevBtn: HTMLButtonElement | null;
+    nextBtn: HTMLButtonElement | null;
+    headerMeta: HTMLElement | null;
+    body: HTMLElement | null;
+  } = {
+    prevBtn: null,
+    nextBtn: null,
+    headerMeta: null,
+    body: null
+  };
+
+  const stepPeriod = (dir: 'prev' | 'next'): 'stepped' | 'loading' | 'stopped' => {
+    if (selectedIdx < 0 || selectedIdx >= buckets.length) {
+      return 'stopped';
+    }
+    const current = buckets[selectedIdx];
+    if (!current) {
+      return 'stopped';
+    }
+    if (dir === 'prev') {
+      if (selectedIdx > 0) {
+        selectBucket(selectedIdx - 1);
+        return 'stepped';
+      }
+      const prevDay = shiftLocalISO(dateInput.value, -1);
+      if (!prevDay) {
+        return 'stopped';
+      }
+      dateInput.value = prevDay;
+      syncDayNavButtons();
+      pendingPeriodNav = { mode: 'prev', boundaryMs: current.start_ms };
+      void loadTimeline();
+      return 'loading';
+    }
+    if (!canStepForwardPeriod(buckets, selectedIdx, dateInput.value, todayLocalISO(), Date.now())) {
+      if (detailRefs.nextBtn) {
+        detailRefs.nextBtn.disabled = true;
+      }
+      return 'stopped';
+    }
+    if (selectedIdx + 1 < buckets.length) {
+      selectBucket(selectedIdx + 1);
+      return 'stepped';
+    }
+    const nextDay = shiftLocalISO(dateInput.value, 1);
+    if (!nextDay || nextDay > todayLocalISO()) {
+      if (detailRefs.nextBtn) {
+        detailRefs.nextBtn.disabled = true;
+      }
+      return 'stopped';
+    }
+    dateInput.value = nextDay;
+    syncDayNavButtons();
+    pendingPeriodNav = { mode: 'next', boundaryMs: current.end_ms };
+    void loadTimeline();
+    return 'loading';
+  };
+  activePeriodStepFn = stepPeriod;
+
+  const wirePeriodButton = (button: HTMLButtonElement, dir: 'prev' | 'next'): void => {
+    let suppressNextClick = false;
+    button.addEventListener('pointerdown', (ev: PointerEvent) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (button.disabled) return;
+      suppressNextClick = true;
+      startPeriodHold(dir, false);
+    });
+    button.addEventListener('pointerleave', () => {
+      if (activePeriodHold && !activePeriodHold.viaKeyboard) {
+        stopPeriodHold();
+      }
+    });
+    button.addEventListener('click', () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      if (!button.disabled) {
+        stepPeriod(dir);
+      }
+    });
+    button.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault();
+      if (ev.repeat || activePeriodHold?.viaKeyboard) return;
+      startPeriodHold(dir, true);
+    });
+    button.addEventListener('blur', () => {
+      if (activePeriodHold?.viaKeyboard) {
+        stopPeriodHold();
+      }
+    });
+  };
+
+  const ensureDetailShell = (): void => {
+    if (detailRefs.prevBtn && detailRefs.nextBtn && detailRefs.headerMeta && detailRefs.body) {
+      return;
+    }
+    detail.innerHTML = '';
+    const header = document.createElement('div');
+    header.className = 'detail-header';
+
+    const nav = document.createElement('div');
+    nav.className = 'period-nav';
+
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.setAttribute('data-period-nav', 'prev');
+    prevBtn.setAttribute('aria-label', 'Previous period');
+    prevBtn.title = 'Previous period';
+    prevBtn.textContent = '<';
+    wirePeriodButton(prevBtn, 'prev');
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.setAttribute('data-period-nav', 'next');
+    nextBtn.setAttribute('aria-label', 'Next period');
+    nextBtn.title = 'Next period';
+    nextBtn.textContent = '>';
+    wirePeriodButton(nextBtn, 'next');
+
+    nav.append(prevBtn, nextBtn);
+
+    const headerMeta = document.createElement('div');
+    headerMeta.className = 'detail-header-meta';
+    header.append(nav, headerMeta);
+
+    const body = document.createElement('div');
+    detail.append(header, body);
+
+    detailRefs.prevBtn = prevBtn;
+    detailRefs.nextBtn = nextBtn;
+    detailRefs.headerMeta = headerMeta;
+    detailRefs.body = body;
+  };
 
   const selectBucket = (idx: number): void => {
     const b = buckets[idx];
@@ -1102,23 +1391,21 @@ function renderSummary(data: TimelineSummary): void {
     selectedIdx = idx;
     barCols[idx]?.classList.add('selected');
 
+    ensureDetailShell();
+    const { headerMeta, body, nextBtn } = detailRefs;
+    if (!headerMeta || !body || !nextBtn) return;
+
     const nowMs = Date.now();
     const isFuture = b.start_ms > nowMs;
     const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
     const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
-    const navHtml =
-      `<div class="period-nav">` +
-      `<button type="button" data-period-nav="prev" aria-label="Previous period" title="Previous period">&lt;</button>` +
-      `<button type="button" data-period-nav="next" aria-label="Next period" title="Next period"${canGoNext ? '' : ' disabled'}>&gt;</button>` +
-      `</div>`;
+    nextBtn.disabled = !canGoNext;
 
     if (isFuture && isEmptyFutureBucket(b, nowMs)) {
-      detail.innerHTML =
-        `<div class="detail-header">` +
-        navHtml +
+      headerMeta.innerHTML =
         `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
-        `<span class="pill future">Future period</span>` +
-        `</div>` +
+        `<span class="pill future">Future period</span>`;
+      body.innerHTML =
         `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
     } else {
       const appList = Object.entries(b.apps ?? {})
@@ -1138,9 +1425,7 @@ function renderSummary(data: TimelineSummary): void {
         st === 'degraded' ? `Permissions OFF (${disabledList})` :
         'No heartbeat (offline, force-stopped, or uninstalled)';
 
-      detail.innerHTML =
-        `<div class="detail-header">` +
-        navHtml +
+      headerMeta.innerHTML =
         `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
         `<span class="pill ${statusPillCls}">${statusText}</span>` +
         (isFuture ? '<span class="pill warn">Future timestamp / clock skew</span>' : '') +
@@ -1148,8 +1433,9 @@ function renderSummary(data: TimelineSummary): void {
         `<span class="detail-counts">` +
         `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
         `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
-        `</span>` +
-        `</div>` +
+        `</span>`;
+
+      body.innerHTML =
         `<div class="detail-metrics-grid">` +
         `<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
         `<div class="detail-stat"><div class="detail-stat-label">Foreground</div><div class="detail-stat-val">${fmtDuration(b.foreground_ms)}</div></div>` +
@@ -1161,41 +1447,6 @@ function renderSummary(data: TimelineSummary): void {
         (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
         (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
         (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '');
-    }
-
-    const prevPeriodBtn = detail.querySelector<HTMLButtonElement>('button[data-period-nav="prev"]');
-    const nextPeriodBtn = detail.querySelector<HTMLButtonElement>('button[data-period-nav="next"]');
-    if (prevPeriodBtn) {
-      prevPeriodBtn.addEventListener('click', () => {
-        if (idx > 0) {
-          selectBucket(idx - 1);
-          return;
-        }
-        const prevDay = shiftLocalISO(dateInput.value, -1);
-        if (!prevDay) return;
-        dateInput.value = prevDay;
-        syncDayNavButtons();
-        pendingPeriodNav = { mode: 'prev', boundaryMs: b.start_ms };
-        void loadTimeline();
-      });
-    }
-    if (nextPeriodBtn) {
-      nextPeriodBtn.addEventListener('click', () => {
-        if (!canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), Date.now())) {
-          nextPeriodBtn.disabled = true;
-          return;
-        }
-        if (idx + 1 < buckets.length) {
-          selectBucket(idx + 1);
-          return;
-        }
-        const nextDay = shiftLocalISO(dateInput.value, 1);
-        if (!nextDay || nextDay > todayLocalISO()) return;
-        dateInput.value = nextDay;
-        syncDayNavButtons();
-        pendingPeriodNav = { mode: 'next', boundaryMs: b.end_ms };
-        void loadTimeline();
-      });
     }
   };
 
@@ -1288,7 +1539,23 @@ function renderSummary(data: TimelineSummary): void {
     const targetIdx = findContiguousBucketIndex(buckets, target);
     if (targetIdx >= 0) {
       selectBucket(targetIdx);
+      if (activePeriodHold) {
+        activePeriodHold.waitingForLoad = false;
+        if (activePeriodHold.viaKeyboard) {
+          const btnToFocus = activePeriodHold.dir === 'prev' ? detailRefs.prevBtn : detailRefs.nextBtn;
+          if (btnToFocus && !btnToFocus.disabled) {
+            btnToFocus.focus();
+          }
+        }
+        if (activePeriodHold.dir === 'next' && detailRefs.nextBtn?.disabled) {
+          stopPeriodHold();
+        }
+      }
+    } else {
+      stopPeriodHold();
     }
+  } else {
+    stopPeriodHold();
   }
 
   renderAxisLabels(axis, buckets, multiDay);
@@ -1476,22 +1743,26 @@ deviceSelect.addEventListener('change', () => {
   writePref(PREF_SELECTED_TARGET, deviceSelect.value);
   void loadTimeline();
 });
-prevDayBtn.addEventListener('click', () => {
+bindDayHoldButton(prevDayBtn, () => {
   pendingPeriodNav = null;
+  stopPeriodHold();
   const prev = shiftLocalISO(dateInput.value, -1);
-  if (!prev) return;
+  if (!prev) return false;
   dateInput.value = prev;
   syncDayNavButtons();
   void loadTimeline();
+  return true;
 });
-nextDayBtn.addEventListener('click', () => {
+bindDayHoldButton(nextDayBtn, () => {
   pendingPeriodNav = null;
+  stopPeriodHold();
   const next = shiftLocalISO(dateInput.value, 1);
   const today = todayLocalISO();
-  if (!next || next > today) return;
+  if (!next || next > today) return false;
   dateInput.value = next;
   syncDayNavButtons();
   void loadTimeline();
+  return true;
 });
 dateInput.addEventListener('change', () => {
   pendingPeriodNav = null;

@@ -52,6 +52,11 @@ interface PeriodNavTarget {
   boundaryMs: number;
 }
 
+interface HoldRepeatTiming {
+  initialDelayMs: number;
+  repeatIntervalMs: number;
+}
+
 interface PhoneMonHelpersModule {
   classifyReportFreshness(lastSeenMs: number, reportIntervalMin: number, nowMs?: number): ReportFreshness;
   formatLastSeenText(lastSeenMs: number, nowMs?: number): string;
@@ -68,6 +73,7 @@ interface PhoneMonHelpersModule {
     nowMs?: number
   ): boolean;
   findContiguousBucketIndex(buckets: readonly BucketWindow[], target: PeriodNavTarget): number;
+  getHoldRepeatTiming(kind: 'day' | 'period', reducedMotion: boolean): HoldRepeatTiming;
   escapeHtml(str: string | number | null | undefined): string;
   fmtDuration(ms: number | undefined): string;
   fmtMinutes(totalMin: number): string;
@@ -378,6 +384,19 @@ interface Window {
     return exactIdx >= 0 ? exactIdx : 0;
   }
 
+  function getHoldRepeatTiming(kind: 'day' | 'period', reducedMotion: boolean): HoldRepeatTiming {
+    if (kind === 'day') {
+      return {
+        initialDelayMs: 400,
+        repeatIntervalMs: reducedMotion ? 500 : 350
+      };
+    }
+    return {
+      initialDelayMs: 400,
+      repeatIntervalMs: reducedMotion ? 350 : 180
+    };
+  }
+
   function shouldPersistPairIngestUrl(rawUrl: string, defaultUrl: string): string | null {
     const cleaned = rawUrl.trim().replace(/\/+$/, '');
     const cleanedDefault = defaultUrl.trim().replace(/\/+$/, '');
@@ -394,6 +413,7 @@ interface Window {
     isEmptyFutureBucket,
     canStepForwardPeriod,
     findContiguousBucketIndex,
+    getHoldRepeatTiming,
     escapeHtml,
     fmtDuration,
     fmtMinutes,

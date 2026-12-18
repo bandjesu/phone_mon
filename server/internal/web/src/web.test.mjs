@@ -286,6 +286,13 @@ test('findContiguousBucketIndex selects exact prior or next period across day ro
   assert.equal(H.findContiguousBucketIndex([], { mode: 'prev', boundaryMs: 1000 }), -1);
 });
 
+test('getHoldRepeatTiming returns accessible standard and reduced-motion intervals', () => {
+  assert.deepEqual({ ...H.getHoldRepeatTiming('period', false) }, { initialDelayMs: 400, repeatIntervalMs: 180 });
+  assert.deepEqual({ ...H.getHoldRepeatTiming('period', true) }, { initialDelayMs: 400, repeatIntervalMs: 350 });
+  assert.deepEqual({ ...H.getHoldRepeatTiming('day', false) }, { initialDelayMs: 400, repeatIntervalMs: 350 });
+  assert.deepEqual({ ...H.getHoldRepeatTiming('day', true) }, { initialDelayMs: 400, repeatIntervalMs: 500 });
+});
+
 test('PhoneMonQR.renderSvg handles Version 1, Version 12 boundary, overflow, and ariaLabel escaping', () => {
   const v1Svg = QR.renderSvg('hello', 200);
   assert.match(v1Svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 29 29" width="200" height="200" role="img" aria-label="Device pairing QR code" class="qr-svg">/);
