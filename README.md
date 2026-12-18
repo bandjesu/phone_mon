@@ -59,16 +59,28 @@ The Android app enforces seven local protections:
 - **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects. When you import a custom server CA PEM, `MtlsSslContextBuilder` adds it to system root CAs and does not pin it exclusively.
 - **Private key storage and backup exclusion**: `ClientCertStore` writes the `.p12` bundle and optional custom CA PEM file to app-private storage. It encrypts the `.p12` password with an Android Keystore AES-256-GCM key. `AndroidManifest.xml` sets `android:allowBackup="false"`, and `data_extraction_rules.xml` excludes all app domains from cloud backups and device transfers.
 
+## Design rationale
+
+PhoneMon follows six key architectural decisions:
+
+- **Separate pings and telemetry reports**: `GET /ingest/v1/ping` records live connectivity at server time and flags > 5-minute clock drift. Usage sessions and heartbeats buffer locally for 7 days or until upload so offline gaps do not lose history.
+- **Strict ingest time bounds and clock checks**: Rejecting > 5-minute drift, future timestamps, and data older than `last_reported_point_ms` blocks offline clock tampering. Idempotent duplicate batch retries still succeed. Android also checks wall-clock time against monotonic `elapsedRealtime` to detect manual date changes.
+- **Hardware keys, database sealing, and offline unlock**: Non-extractable Android Keystore ECDSA P-256 keys block fake-reporting apps and seal local SQLite rows against tampering or rollback. After pairing, PhoneMon locks Settings until you scan a 3-minute single-use server-signed QR code.
+- **QR provisioning with manual fallback**: The pairing QR encodes the ingest URL (default `https://<host>/ingest/v1`), device ID, name, interval, and Wi-Fi-only flag. Manual entry stays available for recovery.
+- **Separate local Activity view**: The phone shows a simple 7-day, 15-minute Activity view separated from Settings by a bottom bar. It omits tamper events, check-in markers, and media titles or artists.
+- **Staleness-aware dashboard and zero-Node builds**: The dashboard flags missed check-ins (5-minute leeway) and audit events in the timeline. The last-report badge turns yellow after 1 missed check-in and red after 4. When it turns red, OK permission badges turn yellow to signal stale status. Strict TypeScript (`server/internal/web/src/*.ts`) compiles into embedded `static/*.js` so Go builds need no Node.js runtime.
+
 ## HTTP routes
 
-With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves twelve routes (unsupported HTTP methods return `405`):
+With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves thirteen routes (unsupported HTTP methods return `405`):
 
 | Route                                  | Exposure            | Behavior                                                                                                                                                                                       |
 | -------------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /ingest/v1/ping`                  | Public (mTLS proxy) | Checks cert header (`400`, `401`), ownership (`403`), and optional signature or replay (`401`, `409`). Records check-in at server time, flags `phone_time_ms` > 5-minute drift, returns `200`. |
 | `POST /ingest/v1/pair`                 | Public (mTLS proxy) | Requires `Content-Type: application/json` (`415`). Consumes 10-minute one-time token and binds an ECDSA P-256 key (`200`, `400`, `401`, `403`, `409`, `413`).                                  |
 | `POST /ingest/v1/report`               | Public (mTLS proxy) | Checks signature, 5-minute clock drift, future data, and `last_reported_point_ms`. Stores JSON batch up to 4 MiB and logs `integrity_alerts` (`200`, `400`, `401`, `403`, `409`, `413`).       |
-| `GET /api/v1/devices`                  | Private LAN         | Lists registered devices, pairing status, `profile_id`, and latest heartbeat sorted by `last_seen_ms` (`200`).                                                                                 |
+| `GET / DELETE /api/v1/devices`         | Private LAN         | Lists devices sorted by `last_seen_ms` (`200`), or deletes a device and all its stored data (`403` cross-origin, `400`, `404`).                                                                |
+| `POST /api/v1/devices/rename`          | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Updates `device_label` and preserves the custom name across future reports (`200`, `400`, `404`, `413`).              |
 | `POST /api/v1/devices/profile`         | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Assigns `device_id` to `profile_id`, or unassigns when empty (`200`, `400`, `404`, `413`).                            |
 | `DELETE /api/v1/devices/pairing`       | Private LAN         | Checks same-origin (`403`). Deletes the stored hardware key for `device_id` so the operator can re-pair the device (`200`, `400`, `404`).                                                      |
 | `POST /api/v1/pairing/start`           | Private LAN         | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 10-minute one-time pairing token (`200`, `400`, `413`).                               |
@@ -76,7 +88,7 @@ With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves twelve ro
 | `GET /api/v1/tamper`                   | Private LAN         | Lists up to 50 recent rejected signature, replay, clock-drift, integrity-alert, and unauthorized access alerts (`200`).                                                                        |
 | `GET / POST / DELETE /api/v1/profiles` | Private LAN         | Lists, saves (`403`, `415`), or deletes (`403`, `404`) child profiles (`200`, `400`, `413`). Deleting unassigns devices and keeps telemetry.                                                   |
 | `GET /api/v1/timeline`                 | Private LAN         | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`) (`200`, `400`, `404`).                                         |
-| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with per-device, per-profile, pairing, unlock QR, and tamper views.                                                                                   |
+| `GET /`                                | Private LAN         | Serves the embedded static web dashboard with configurable auto-refresh (5m to 8h, default 15m), timeline alerts, device management, pairing, and unlock QR views.                             |
 
 ## Build and install the server
 

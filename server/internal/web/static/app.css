@@ -200,9 +200,36 @@ main {
   color: #86efac;
 }
 
+.pill.stale {
+  background: rgba(234, 179, 8, 0.2);
+  color: #fde047;
+}
+
 .pill.warn {
   background: rgba(239, 68, 68, 0.2);
   color: #fca5a5;
+}
+
+.health-metric-row {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.health-heart {
+  color: #fb7185;
+}
+
+.health-check {
+  color: var(--color-checkin);
+}
+
+.metric-sub {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--color-muted-fg);
+  margin-top: 4px;
 }
 
 .cards {
@@ -406,14 +433,86 @@ main {
 }
 
 .bucket-detail {
-  margin-top: 12px;
-  padding: 10px 14px;
-  background: rgba(15, 23, 42, 0.75);
+  margin-top: 14px;
+  padding: 16px 18px;
+  min-height: 118px;
+  background: rgba(15, 23, 42, 0.78);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-sm);
-  font-size: 0.85rem;
+  font-size: 0.88rem;
+  line-height: 1.55;
   color: var(--color-muted-fg);
   overflow-wrap: anywhere;
+}
+
+.detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  color: var(--color-fg);
+}
+
+.detail-time {
+  font-size: 0.98rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.detail-stat {
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.detail-stat-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-muted-fg);
+}
+
+.detail-stat-val {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--color-fg);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-list-row {
+  margin-top: 6px;
+}
+
+.detail-list-label {
+  font-weight: 600;
+  color: var(--color-fg);
+  margin-right: 6px;
+}
+
+.detail-alert-row {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
 }
 
 .grid-2 {

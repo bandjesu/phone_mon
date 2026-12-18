@@ -392,6 +392,22 @@ async function loadDirectory(): Promise<void> {
   }
 }
 
+// Flag a device yellow after 1 missed check-in and red after 4 missed check-ins (with 5-minute leeway).
+// When the report status turns red, OK permission badges turn yellow to signal stale data.
+function classifyReportFreshness(lastSeenMs: number, reportIntervalMin: number): 'ok' | 'stale' | 'warn' {
+  const intervalMin = Math.max(15, reportIntervalMin || 15);
+  const intervalMs = intervalMin * 60 * 1000;
+  const leewayMs = 5 * 60 * 1000;
+  const ageMs = Date.now() - lastSeenMs;
+  if (ageMs > 4 * intervalMs + leewayMs) {
+    return 'warn';
+  }
+  if (ageMs > intervalMs + leewayMs) {
+    return 'stale';
+  }
+  return 'ok';
+}
+
 function renderHealthForSelection(sel: DashboardSelection | null): void {
   const el = requireElement<HTMLElement>('healthBar');
   if (!sel) {
@@ -410,17 +426,26 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
       return;
     }
     const newestMs = Math.max(...devs.map((d) => d.last_seen_ms || 0));
+    const maxIntervalMin = Math.max(
+      15,
+      ...devs.map((d) => d.latest_heartbeat?.report_interval_minutes || 15)
+    );
+    const freshness = classifyReportFreshness(newestMs, maxIntervalMin);
     const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
     const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
     const allOk = (fn: (h: Heartbeat) => boolean): boolean =>
       devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
-    const pill = (ok: boolean, label: string): string =>
-      `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
-    let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) | <strong>Latest report:</strong> ${escapeHtml(seenText)}`;
-    html += pill(allOk((h) => h.usage_access_granted), 'Usage');
-    html += pill(allOk((h) => h.notification_access_granted), 'Notifications');
-    html += pill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
-    html += pill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
+    const permPill = (ok: boolean, label: string): string => {
+      const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
+      const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
+      return `<span class="pill ${cls}"${title}>${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
+    };
+    let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) ` +
+      `<span class="pill ${freshness}">Latest report: ${escapeHtml(seenText)}</span>`;
+    html += permPill(allOk((h) => h.usage_access_granted), 'Usage');
+    html += permPill(allOk((h) => h.notification_access_granted), 'Notifications');
+    html += permPill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
+    html += permPill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
     el.innerHTML = html;
     return;
   }
@@ -431,11 +456,15 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
     return;
   }
   const hb = dev.latest_heartbeat;
+  const freshness = classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
   const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
   const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
-  const pill = (ok: boolean, label: string): string =>
-    `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'OK' : 'OFF'}</span>`;
-  let html = `<strong>Last report:</strong> ${escapeHtml(seenText)}`;
+  const permPill = (ok: boolean, label: string): string => {
+    const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
+    const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
+    return `<span class="pill ${cls}"${title}>${label}: ${ok ? 'OK' : 'OFF'}</span>`;
+  };
+  let html = `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
   if (dev.client_cert_cn) {
     html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
   }
@@ -446,10 +475,10 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
     html += '<span class="pill warn">Unpaired</span>';
   }
   if (hb) {
-    html += pill(hb.usage_access_granted, 'Usage');
-    html += pill(hb.notification_access_granted, 'Notifications');
-    html += pill(hb.accessibility_enabled, 'Accessibility/PiP');
-    html += pill(hb.battery_opt_ignored, 'No Battery Opt');
+    html += permPill(hb.usage_access_granted, 'Usage');
+    html += permPill(hb.notification_access_granted, 'Notifications');
+    html += permPill(hb.accessibility_enabled, 'Accessibility/PiP');
+    html += permPill(hb.battery_opt_ignored, 'No Battery Opt');
     html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
   }
   el.innerHTML = html;
@@ -934,8 +963,13 @@ function renderSummary(data: TimelineSummary): void {
   requireElement<HTMLElement>('metricPip').textContent = fmtDuration(data.total_pip_ms);
   requireElement<HTMLElement>('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
   requireElement<HTMLElement>('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
-  requireElement<HTMLElement>('metricHealth').textContent =
-    `${data.total_heartbeats || 0} / ${data.total_server_checkins || 0}`;
+  const expectedCheckins = (data.total_server_checkins || 0) + (data.total_missed_checkins || 0);
+  requireElement<HTMLElement>('metricHealth').innerHTML =
+    `<div class="health-metric-row">` +
+    `<span>${data.total_heartbeats || 0} <span class="health-heart" aria-label="heartbeats">♥</span></span>` +
+    `<span>${data.total_server_checkins || 0} <span class="health-check" aria-label="check-ins">✓</span></span>` +
+    `</div>` +
+    `<div class="metric-sub">Expected: ${expectedCheckins}</div>`;
 
   const timeline = requireElement<HTMLElement>('timeline');
   const axis = requireElement<HTMLElement>('axisLabels');
@@ -1024,24 +1058,33 @@ function renderSummary(data: TimelineSummary): void {
       const tamperList = (b.tamper_events ?? [])
         .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
         .join(', ');
+      const statusPillCls = st === 'alive' ? 'ok' : st === 'degraded' ? 'warn' : 'stale';
       const statusText =
         st === 'alive' ? 'Alive (all permissions OK)' :
         st === 'degraded' ? `Permissions OFF (${disabledList})` :
         'No heartbeat (offline, force-stopped, or uninstalled)';
 
       detail.innerHTML =
-        `<strong>${fmtClock(b.start_ms)} - ${fmtClock(b.end_ms)}</strong> | ` +
-        `Status: <strong>${statusText}</strong> | ` +
-        `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}` +
-        (b.missed_checkin ? ' | <span class="pill warn">Missed check-in</span>' : '') +
-        `<br>` +
-        `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
-        `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)} | ` +
-        `Hotspot: ${fmtDuration(b.hotspot_ms)}` +
-        (tamperList ? `<br><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span>` : '') +
-        (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
-        (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
-        (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
+        `<div class="detail-header">` +
+        `<span class="detail-time">${fmtClock(b.start_ms)} – ${fmtClock(b.end_ms)}</span>` +
+        `<span class="pill ${statusPillCls}">${statusText}</span>` +
+        (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
+        `<span class="detail-counts">` +
+        `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
+        `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
+        `</span>` +
+        `</div>` +
+        `<div class="detail-metrics-grid">` +
+        `<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
+        `<div class="detail-stat"><div class="detail-stat-label">Foreground</div><div class="detail-stat-val">${fmtDuration(b.foreground_ms)}</div></div>` +
+        `<div class="detail-stat"><div class="detail-stat-label">PiP</div><div class="detail-stat-val">${fmtDuration(b.pip_ms)}</div></div>` +
+        `<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
+        `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
+        `</div>` +
+        (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
+        (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span class="mono">${appList}</span></div>` : '') +
+        (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span class="mono">${pipList}</span></div>` : '') +
+        (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span class="mono">${lockedList}</span></div>` : '');
     };
     col.addEventListener('mouseenter', showDetail);
     col.addEventListener('click', showDetail);
