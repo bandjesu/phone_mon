@@ -6,6 +6,7 @@ import (
 	"io/fs"
 )
 
+//go:generate tsc -p tsconfig.json
 //go:embed static/*
 var rawFS embed.FS
 

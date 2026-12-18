@@ -1,861 +1,863 @@
-const deviceSelect = document.getElementById('deviceSelect');
-const dateInput = document.getElementById('dateInput');
-const bucketSelect = document.getElementById('bucketSelect');
-const refreshBtn = document.getElementById('refreshBtn');
-const errorBanner = document.getElementById('errorBanner');
-const profileIdInput = document.getElementById('profileIdInput');
-const profileNameInput = document.getElementById('profileNameInput');
-const saveProfileBtn = document.getElementById('saveProfileBtn');
+"use strict";
+function requireElement(id) {
+    const el = document.getElementById(id);
+    if (!el) {
+        throw new Error(`Missing required dashboard element: #${id}`);
+    }
+    return el;
+}
+const deviceSelect = requireElement('deviceSelect');
+const dateInput = requireElement('dateInput');
+const bucketSelect = requireElement('bucketSelect');
+const refreshBtn = requireElement('refreshBtn');
+const errorBanner = requireElement('errorBanner');
+const profileIdInput = requireElement('profileIdInput');
+const profileNameInput = requireElement('profileNameInput');
+const saveProfileBtn = requireElement('saveProfileBtn');
 const pairIngestUrlInput = document.getElementById('pairIngestUrlInput');
-const pairDeviceIdInput = document.getElementById('pairDeviceIdInput');
+const pairDeviceIdInput = requireElement('pairDeviceIdInput');
 const pairDeviceLabelInput = document.getElementById('pairDeviceLabelInput');
 const pairIntervalInput = document.getElementById('pairIntervalInput');
 const pairWifiOnlyInput = document.getElementById('pairWifiOnlyInput');
-const generateTokenBtn = document.getElementById('generateTokenBtn');
-const generateUnlockBtn = document.getElementById('generateUnlockBtn');
-const pairingTokenBox = document.getElementById('pairingTokenBox');
-
+const generateTokenBtn = requireElement('generateTokenBtn');
+const generateUnlockBtn = requireElement('generateUnlockBtn');
+const pairingTokenBox = requireElement('pairingTokenBox');
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
 let tamperError = '';
 let timelineAbort = null;
-
 const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
-
 function pad(n) {
-  return String(n).padStart(2, '0');
+    return String(n).padStart(2, '0');
 }
-
 function todayLocalISO() {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const d = new Date();
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
-
 function fmtDuration(ms) {
-  if (!ms || ms <= 0) return '0m';
-  const totalSec = Math.round(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+    if (!ms || ms <= 0)
+        return '0m';
+    const totalSec = Math.round(ms / 1000);
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0)
+        return `${h}h ${m}m`;
+    if (m > 0)
+        return `${m}m ${s}s`;
+    return `${s}s`;
 }
-
 function fmtClock(ms) {
-  const d = new Date(ms);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const d = new Date(ms);
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
-
-function escapeHtml(str) {
-  return String(str || '').replace(/[&<>"']/g, (c) => ({
+const HTML_ESCAPE_MAP = {
     '&': '&amp;',
     '<': '&lt;',
     '>': '&gt;',
     '"': '&quot;',
     "'": '&#39;'
-  }[c]));
+};
+function escapeHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPE_MAP[c] ?? c);
 }
-
 function showError(msg) {
-  errorBanner.textContent = msg;
-  errorBanner.hidden = false;
+    errorBanner.textContent = msg;
+    errorBanner.hidden = false;
 }
-
 // Keep an active tamper error visible until loadDirectory clears it.
 function syncErrorBanner() {
-  if (tamperError) {
-    showError(tamperError);
-    return;
-  }
-  errorBanner.textContent = '';
-  errorBanner.hidden = true;
+    if (tamperError) {
+        showError(tamperError);
+        return;
+    }
+    errorBanner.textContent = '';
+    errorBanner.hidden = true;
 }
-
 function parseLocalDayRange(value) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return null;
-  }
-  const parts = value.split('-').map(Number);
-  const startDate = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
-  if (
-    startDate.getFullYear() !== parts[0] ||
-    startDate.getMonth() !== parts[1] - 1 ||
-    startDate.getDate() !== parts[2]
-  ) {
-    return null;
-  }
-  const start = startDate.getTime();
-  const end = new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).getTime();
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-    return null;
-  }
-  return { start, end };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return null;
+    }
+    const parts = value.split('-').map(Number);
+    const startDate = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+    if (startDate.getFullYear() !== parts[0] ||
+        startDate.getMonth() !== parts[1] - 1 ||
+        startDate.getDate() !== parts[2]) {
+        return null;
+    }
+    const start = startDate.getTime();
+    const end = new Date(parts[0], parts[1] - 1, parts[2] + 1, 0, 0, 0, 0).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+        return null;
+    }
+    return { start, end };
 }
-
 function parseSelection(val) {
-  if (!val) return null;
-  if (val.startsWith('profile:')) {
-    return { kind: 'profile', id: val.slice('profile:'.length) };
-  }
-  if (val.startsWith('device:')) {
-    return { kind: 'device', id: val.slice('device:'.length) };
-  }
-  return null;
+    if (!val)
+        return null;
+    if (val.startsWith('profile:')) {
+        return { kind: 'profile', id: val.slice('profile:'.length) };
+    }
+    if (val.startsWith('device:')) {
+        return { kind: 'device', id: val.slice('device:'.length) };
+    }
+    return null;
 }
-
+async function parseErrorBody(res) {
+    try {
+        return (await res.json());
+    }
+    catch {
+        // Non-JSON error bodies fall back to HTTP status text.
+        return {};
+    }
+}
 async function loadDirectory() {
-  try {
-    const [devRes, profRes, tamperRes] = await Promise.all([
-      fetch('/api/v1/devices'),
-      fetch('/api/v1/profiles'),
-      fetch('/api/v1/tamper')
-    ]);
-    if (!devRes.ok) {
-      showError(`The dashboard failed to load devices (HTTP ${devRes.status}).`);
-      return;
+    try {
+        const [devRes, profRes, tamperRes] = await Promise.all([
+            fetch('/api/v1/devices'),
+            fetch('/api/v1/profiles'),
+            fetch('/api/v1/tamper')
+        ]);
+        if (!devRes.ok) {
+            showError(`The dashboard failed to load devices (HTTP ${devRes.status}).`);
+            return;
+        }
+        if (!profRes.ok) {
+            showError(`The dashboard failed to load profiles (HTTP ${profRes.status}).`);
+            return;
+        }
+        const devData = (await devRes.json());
+        const profData = (await profRes.json());
+        let tamperData = { events: [] };
+        if (tamperRes.ok) {
+            tamperData = (await tamperRes.json());
+            tamperError = '';
+        }
+        else {
+            tamperError = `The dashboard failed to load tamper alerts (HTTP ${tamperRes.status}).`;
+        }
+        syncErrorBanner();
+        devicesCache = devData.devices ?? [];
+        profilesCache = profData.profiles ?? [];
+        tamperCache = tamperData.events ?? [];
+        const prev = deviceSelect.value;
+        deviceSelect.innerHTML = '';
+        const validValues = new Set();
+        if (profilesCache.length > 0) {
+            const group = document.createElement('optgroup');
+            group.label = 'Profiles (Combined)';
+            for (const p of profilesCache) {
+                const opt = document.createElement('option');
+                const val = `profile:${p.profile_id}`;
+                const count = (p.devices ?? []).length;
+                opt.value = val;
+                opt.textContent = `All devices: ${p.display_name} (${count})`;
+                group.appendChild(opt);
+                validValues.add(val);
+            }
+            deviceSelect.appendChild(group);
+        }
+        if (devicesCache.length > 0) {
+            const group = document.createElement('optgroup');
+            group.label = 'Devices';
+            for (const d of devicesCache) {
+                const opt = document.createElement('option');
+                const val = `device:${d.device_id}`;
+                opt.value = val;
+                opt.textContent = `${d.device_label || d.device_id} (${d.device_id})`;
+                group.appendChild(opt);
+                validValues.add(val);
+            }
+            deviceSelect.appendChild(group);
+        }
+        if (validValues.size === 0) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = 'No profiles or devices available';
+            deviceSelect.appendChild(opt);
+            renderHealthForSelection(null);
+        }
+        else {
+            if (prev && validValues.has(prev)) {
+                deviceSelect.value = prev;
+            }
+            renderHealthForSelection(parseSelection(deviceSelect.value));
+        }
+        renderProfileManager();
+        renderPairingAndTamper();
     }
-    if (!profRes.ok) {
-      showError(`The dashboard failed to load profiles (HTTP ${profRes.status}).`);
-      return;
+    catch {
+        showError('The dashboard failed to load devices and profiles. Check the server connection.');
     }
-    const devData = await devRes.json();
-    const profData = await profRes.json();
-    let tamperData = { events: [] };
-    if (tamperRes.ok) {
-      tamperData = await tamperRes.json();
-      tamperError = '';
-    } else {
-      tamperError = `The dashboard failed to load tamper alerts (HTTP ${tamperRes.status}).`;
-    }
-    syncErrorBanner();
-    devicesCache = devData.devices || [];
-    profilesCache = profData.profiles || [];
-    tamperCache = tamperData.events || [];
-
-    const prev = deviceSelect.value;
-    deviceSelect.innerHTML = '';
-
-    const validValues = new Set();
-    if (profilesCache.length > 0) {
-      const group = document.createElement('optgroup');
-      group.label = 'Profiles (Combined)';
-      for (const p of profilesCache) {
-        const opt = document.createElement('option');
-        const val = `profile:${p.profile_id}`;
-        const count = (p.devices || []).length;
-        opt.value = val;
-        opt.textContent = `All devices: ${p.display_name} (${count})`;
-        group.appendChild(opt);
-        validValues.add(val);
-      }
-      deviceSelect.appendChild(group);
-    }
-
-    if (devicesCache.length > 0) {
-      const group = document.createElement('optgroup');
-      group.label = 'Devices';
-      for (const d of devicesCache) {
-        const opt = document.createElement('option');
-        const val = `device:${d.device_id}`;
-        opt.value = val;
-        opt.textContent = `${d.device_label || d.device_id} (${d.device_id})`;
-        group.appendChild(opt);
-        validValues.add(val);
-      }
-      deviceSelect.appendChild(group);
-    }
-
-    if (validValues.size === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = 'No profiles or devices available';
-      deviceSelect.appendChild(opt);
-      renderHealthForSelection(null);
-    } else {
-      if (prev && validValues.has(prev)) {
-        deviceSelect.value = prev;
-      }
-      renderHealthForSelection(parseSelection(deviceSelect.value));
-    }
-
-    renderProfileManager();
-    renderPairingAndTamper();
-  } catch (err) {
-    showError('The dashboard failed to load devices and profiles. Check the server connection.');
-  }
 }
-
 function renderHealthForSelection(sel) {
-  const el = document.getElementById('healthBar');
-  if (!sel) {
-    el.textContent = 'No devices send reports yet.';
-    return;
-  }
-  if (sel.kind === 'profile') {
-    const prof = profilesCache.find((p) => p.profile_id === sel.id);
-    if (!prof) {
-      el.textContent = 'Selected profile does not exist.';
-      return;
+    const el = requireElement('healthBar');
+    if (!sel) {
+        el.textContent = 'No devices send reports yet.';
+        return;
     }
-    const devs = prof.devices || [];
-    if (devs.length === 0) {
-      el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
-      return;
+    if (sel.kind === 'profile') {
+        const prof = profilesCache.find((p) => p.profile_id === sel.id);
+        if (!prof) {
+            el.textContent = 'Selected profile does not exist.';
+            return;
+        }
+        const devs = prof.devices ?? [];
+        if (devs.length === 0) {
+            el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
+            return;
+        }
+        const newestMs = Math.max(...devs.map((d) => d.last_seen_ms || 0));
+        const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
+        const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
+        const allOk = (fn) => devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
+        const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
+        let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) | <strong>Latest report:</strong> ${escapeHtml(seenText)}`;
+        html += pill(allOk((h) => h.usage_access_granted), 'Usage');
+        html += pill(allOk((h) => h.notification_access_granted), 'Notifications');
+        html += pill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
+        html += pill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
+        el.innerHTML = html;
+        return;
     }
-    const newestMs = Math.max(...devs.map((d) => d.last_seen_ms || 0));
-    const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
+    const dev = devicesCache.find((d) => d.device_id === sel.id);
+    if (!dev) {
+        el.textContent = 'No devices send reports yet.';
+        return;
+    }
+    const hb = dev.latest_heartbeat;
+    const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
     const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
-    const allOk = (fn) => devs.every((d) => d.latest_heartbeat && fn(d.latest_heartbeat));
-    const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
-    let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) | <strong>Latest report:</strong> ${escapeHtml(seenText)}`;
-    html += pill(allOk((h) => h.usage_access_granted), 'Usage');
-    html += pill(allOk((h) => h.notification_access_granted), 'Notifications');
-    html += pill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
-    html += pill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
+    const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'OK' : 'OFF'}</span>`;
+    let html = `<strong>Last report:</strong> ${escapeHtml(seenText)}`;
+    if (dev.client_cert_cn) {
+        html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
+    }
+    if (dev.paired) {
+        const keyLabel = dev.hardware_backed ? 'HW Key' : 'Key';
+        html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint ?? '')})</span>`;
+    }
+    else {
+        html += '<span class="pill warn">Unpaired</span>';
+    }
+    if (hb) {
+        html += pill(hb.usage_access_granted, 'Usage');
+        html += pill(hb.notification_access_granted, 'Notifications');
+        html += pill(hb.accessibility_enabled, 'Accessibility/PiP');
+        html += pill(hb.battery_opt_ignored, 'No Battery Opt');
+        html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
+    }
     el.innerHTML = html;
-    return;
-  }
-
-  const dev = devicesCache.find((d) => d.device_id === sel.id);
-  if (!dev) {
-    el.textContent = 'No devices send reports yet.';
-    return;
-  }
-  const hb = dev.latest_heartbeat;
-  const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
-  const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
-  const pill = (ok, label) => `<span class="pill ${ok ? 'ok' : 'warn'}">${label}: ${ok ? 'OK' : 'OFF'}</span>`;
-  let html = `<strong>Last report:</strong> ${escapeHtml(seenText)}`;
-  if (dev.client_cert_cn) {
-    html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
-  }
-  if (dev.paired) {
-    const keyLabel = dev.hardware_backed ? 'HW Key' : 'Key';
-    html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint || '')})</span>`;
-  } else {
-    html += '<span class="pill warn">Unpaired</span>';
-  }
-  if (hb) {
-    html += pill(hb.usage_access_granted, 'Usage');
-    html += pill(hb.notification_access_granted, 'Notifications');
-    html += pill(hb.accessibility_enabled, 'Accessibility/PiP');
-    html += pill(hb.battery_opt_ignored, 'No Battery Opt');
-    html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
-  }
-  el.innerHTML = html;
 }
-
 function renderProfileManager() {
-  const profWrap = document.getElementById('profileListWrap');
-  if (profilesCache.length === 0) {
-    profWrap.innerHTML = '<div class="empty">Create a profile to group multiple devices.</div>';
-  } else {
-    const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Name</th><th>ID</th><th>Devices</th><th>Action</th></tr></thead>';
-    const tbody = document.createElement('tbody');
-    for (const p of profilesCache) {
-      const tr = document.createElement('tr');
-      const tdName = document.createElement('td');
-      tdName.textContent = p.display_name;
-      const tdId = document.createElement('td');
-      tdId.className = 'mono';
-      tdId.textContent = p.profile_id;
-      const tdCount = document.createElement('td');
-      tdCount.textContent = String((p.devices || []).length);
-      const tdAct = document.createElement('td');
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn-danger';
-      btn.textContent = 'Delete';
-      btn.addEventListener('click', () => deleteProfile(p.profile_id));
-      tdAct.appendChild(btn);
-      tr.append(tdName, tdId, tdCount, tdAct);
-      tbody.appendChild(tr);
+    const profWrap = requireElement('profileListWrap');
+    if (profilesCache.length === 0) {
+        profWrap.innerHTML = '<div class="empty">Create a profile to group multiple devices.</div>';
     }
-    table.appendChild(tbody);
-    profWrap.innerHTML = '';
-    profWrap.appendChild(table);
-  }
-
-  const devWrap = document.getElementById('deviceAssignWrap');
-  if (devicesCache.length === 0) {
-    devWrap.innerHTML = '<div class="empty">No devices available for assignment.</div>';
-    return;
-  }
-  const table = document.createElement('table');
-  table.innerHTML = '<thead><tr><th>Device</th><th>Profile</th></tr></thead>';
-  const tbody = document.createElement('tbody');
-  for (const d of devicesCache) {
-    const tr = document.createElement('tr');
-    const tdDev = document.createElement('td');
-    tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>`;
-    const tdSel = document.createElement('td');
-    const sel = document.createElement('select');
-    sel.setAttribute('aria-label', `Profile for ${d.device_id}`);
-    const emptyOpt = document.createElement('option');
-    emptyOpt.value = '';
-    emptyOpt.textContent = 'Unassigned';
-    sel.appendChild(emptyOpt);
-    for (const p of profilesCache) {
-      const opt = document.createElement('option');
-      opt.value = p.profile_id;
-      opt.textContent = p.display_name;
-      sel.appendChild(opt);
+    else {
+        const table = document.createElement('table');
+        table.innerHTML = '<thead><tr><th>Name</th><th>ID</th><th>Devices</th><th>Action</th></tr></thead>';
+        const tbody = document.createElement('tbody');
+        for (const p of profilesCache) {
+            const tr = document.createElement('tr');
+            const tdName = document.createElement('td');
+            tdName.textContent = p.display_name;
+            const tdId = document.createElement('td');
+            tdId.className = 'mono';
+            tdId.textContent = p.profile_id;
+            const tdCount = document.createElement('td');
+            tdCount.textContent = String((p.devices ?? []).length);
+            const tdAct = document.createElement('td');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn-danger';
+            btn.textContent = 'Delete';
+            btn.addEventListener('click', () => {
+                void deleteProfile(p.profile_id);
+            });
+            tdAct.appendChild(btn);
+            tr.append(tdName, tdId, tdCount, tdAct);
+            tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        profWrap.innerHTML = '';
+        profWrap.appendChild(table);
     }
-    sel.value = d.profile_id || '';
-    sel.addEventListener('change', () => assignDeviceProfile(d.device_id, sel.value));
-    tdSel.appendChild(sel);
-    tr.append(tdDev, tdSel);
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  devWrap.innerHTML = '';
-  devWrap.appendChild(table);
-}
-
-function renderPairingAndTamper() {
-  const keysWrap = document.getElementById('pairedKeysWrap');
-  if (devicesCache.length === 0) {
-    keysWrap.innerHTML = '<div class="empty">No devices registered yet.</div>';
-  } else {
+    const devWrap = requireElement('deviceAssignWrap');
+    if (devicesCache.length === 0) {
+        devWrap.innerHTML = '<div class="empty">No devices available for assignment.</div>';
+        return;
+    }
     const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Device</th><th>Key</th><th>Seq</th><th>Action</th></tr></thead>';
+    table.innerHTML = '<thead><tr><th>Device</th><th>Profile</th></tr></thead>';
     const tbody = document.createElement('tbody');
     for (const d of devicesCache) {
-      const tr = document.createElement('tr');
-      const tdDev = document.createElement('td');
-      tdDev.textContent = d.device_label || d.device_id;
-      const tdKey = document.createElement('td');
-      tdKey.className = 'mono';
-      tdKey.textContent = d.paired
-        ? `${d.hardware_backed ? 'HW' : 'SW'} ${d.key_fingerprint || ''}`
-        : 'Unpaired';
-      const tdSeq = document.createElement('td');
-      tdSeq.textContent = d.paired ? String(d.last_seq || 0) : '-';
-      const tdAct = document.createElement('td');
-      if (d.paired) {
-        const unlockBtn = document.createElement('button');
-        unlockBtn.type = 'button';
-        unlockBtn.className = 'btn-inline-gap';
-        unlockBtn.textContent = 'Unlock QR';
-        unlockBtn.addEventListener('click', () => generateUnlockQr(d.device_id));
-        tdAct.appendChild(unlockBtn);
-
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn-danger';
-        btn.textContent = 'Unpair';
-        btn.addEventListener('click', () => revokeDevicePairing(d.device_id));
-        tdAct.appendChild(btn);
-      } else {
-        tdAct.textContent = '-';
-      }
-      tr.append(tdDev, tdKey, tdSeq, tdAct);
-      tbody.appendChild(tr);
+        const tr = document.createElement('tr');
+        const tdDev = document.createElement('td');
+        tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>`;
+        const tdSel = document.createElement('td');
+        const sel = document.createElement('select');
+        sel.setAttribute('aria-label', `Profile for ${d.device_id}`);
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = 'Unassigned';
+        sel.appendChild(emptyOpt);
+        for (const p of profilesCache) {
+            const opt = document.createElement('option');
+            opt.value = p.profile_id;
+            opt.textContent = p.display_name;
+            sel.appendChild(opt);
+        }
+        sel.value = d.profile_id ?? '';
+        sel.addEventListener('change', () => {
+            void assignDeviceProfile(d.device_id, sel.value);
+        });
+        tdSel.appendChild(sel);
+        tr.append(tdDev, tdSel);
+        tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    keysWrap.innerHTML = '';
-    keysWrap.appendChild(table);
-  }
-
-  const tamperWrap = document.getElementById('tamperEventsWrap');
-  if (tamperError) {
-    tamperWrap.innerHTML = `<div class="empty">${escapeHtml(tamperError)}</div>`;
-    return;
-  }
-  if (tamperCache.length === 0) {
-    tamperWrap.innerHTML = '<div class="empty">No tamper or signature alerts recorded.</div>';
-    return;
-  }
-  renderTable('tamperEventsWrap', tamperCache.slice(0, 20), ['Time', 'Device', 'Event', 'Details'], (ev) => [
-    fmtClock(ev.timestamp_ms),
-    `<span class="mono">${escapeHtml(ev.device_id)}</span>`,
-    `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
-    escapeHtml(ev.details)
-  ]);
+    devWrap.innerHTML = '';
+    devWrap.appendChild(table);
 }
-
+function renderPairingAndTamper() {
+    const keysWrap = requireElement('pairedKeysWrap');
+    if (devicesCache.length === 0) {
+        keysWrap.innerHTML = '<div class="empty">No devices registered yet.</div>';
+    }
+    else {
+        const table = document.createElement('table');
+        table.innerHTML = '<thead><tr><th>Device</th><th>Key</th><th>Seq</th><th>Action</th></tr></thead>';
+        const tbody = document.createElement('tbody');
+        for (const d of devicesCache) {
+            const tr = document.createElement('tr');
+            const tdDev = document.createElement('td');
+            tdDev.textContent = d.device_label || d.device_id;
+            const tdKey = document.createElement('td');
+            tdKey.className = 'mono';
+            tdKey.textContent = d.paired
+                ? `${d.hardware_backed ? 'HW' : 'SW'} ${d.key_fingerprint ?? ''}`
+                : 'Unpaired';
+            const tdSeq = document.createElement('td');
+            tdSeq.textContent = d.paired ? String(d.last_seq ?? 0) : '-';
+            const tdAct = document.createElement('td');
+            if (d.paired) {
+                const unlockBtn = document.createElement('button');
+                unlockBtn.type = 'button';
+                unlockBtn.className = 'btn-inline-gap';
+                unlockBtn.textContent = 'Unlock QR';
+                unlockBtn.addEventListener('click', () => {
+                    void generateUnlockQr(d.device_id);
+                });
+                tdAct.appendChild(unlockBtn);
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn-danger';
+                btn.textContent = 'Unpair';
+                btn.addEventListener('click', () => {
+                    void revokeDevicePairing(d.device_id);
+                });
+                tdAct.appendChild(btn);
+            }
+            else {
+                tdAct.textContent = '-';
+            }
+            tr.append(tdDev, tdKey, tdSeq, tdAct);
+            tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        keysWrap.innerHTML = '';
+        keysWrap.appendChild(table);
+    }
+    const tamperWrap = requireElement('tamperEventsWrap');
+    if (tamperError) {
+        tamperWrap.innerHTML = `<div class="empty">${escapeHtml(tamperError)}</div>`;
+        return;
+    }
+    if (tamperCache.length === 0) {
+        tamperWrap.innerHTML = '<div class="empty">No tamper or signature alerts recorded.</div>';
+        return;
+    }
+    renderTable('tamperEventsWrap', tamperCache.slice(0, 20), ['Time', 'Device', 'Event', 'Details'], (ev) => [
+        fmtClock(ev.timestamp_ms),
+        `<span class="mono">${escapeHtml(ev.device_id)}</span>`,
+        `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
+        escapeHtml(ev.details)
+    ]);
+}
 async function generatePairingToken() {
-  const deviceId = pairDeviceIdInput.value.trim();
-  const ingestUrl = pairIngestUrlInput ? pairIngestUrlInput.value.trim().replace(/\/+$/, '') : '';
-  const deviceLabel = pairDeviceLabelInput ? pairDeviceLabelInput.value.trim() : '';
-  const rawInterval = pairIntervalInput ? parseInt(pairIntervalInput.value, 10) : 15;
-  const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440 ? rawInterval : 15;
-  const wifiOnly = pairWifiOnlyInput ? Boolean(pairWifiOnlyInput.checked) : true;
-  if (ingestUrl) {
-    try {
-      localStorage.setItem('phonemon_pair_ingest_url', ingestUrl);
-    } catch (_) {
-      // Ignore storage errors in restricted browsers.
-    }
-  }
-  try {
-    const res = await fetch('/api/v1/pairing/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id: deviceId })
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      showError(errBody.error || `The dashboard failed to generate a pairing token (HTTP ${res.status}).`);
-      return;
-    }
-    const data = await res.json();
-    syncErrorBanner();
-    const exp = new Date(data.expires_at_ms).toLocaleTimeString();
-    let qrUri = `phonemon://pair?token=${encodeURIComponent(data.pairing_token)}`;
+    const deviceId = pairDeviceIdInput.value.trim();
+    const ingestUrl = pairIngestUrlInput ? pairIngestUrlInput.value.trim().replace(/\/+$/, '') : '';
+    const deviceLabel = pairDeviceLabelInput ? pairDeviceLabelInput.value.trim() : '';
+    const rawInterval = pairIntervalInput ? parseInt(pairIntervalInput.value, 10) : 15;
+    const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440 ? rawInterval : 15;
+    const wifiOnly = pairWifiOnlyInput ? Boolean(pairWifiOnlyInput.checked) : true;
     if (ingestUrl) {
-      qrUri += `&url=${encodeURIComponent(ingestUrl)}`;
+        try {
+            localStorage.setItem('phonemon_pair_ingest_url', ingestUrl);
+        }
+        catch {
+            // Ignore storage errors in restricted browsers.
+        }
     }
-    if (data.device_id) {
-      qrUri += `&device_id=${encodeURIComponent(data.device_id)}`;
+    try {
+        const res = await fetch('/api/v1/pairing/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_id: deviceId })
+        });
+        if (!res.ok) {
+            const errBody = await parseErrorBody(res);
+            showError(errBody.error || `The dashboard failed to generate a pairing token (HTTP ${res.status}).`);
+            return;
+        }
+        const data = (await res.json());
+        syncErrorBanner();
+        const exp = new Date(data.expires_at_ms).toLocaleTimeString();
+        let qrUri = `phonemon://pair?token=${encodeURIComponent(data.pairing_token)}`;
+        if (ingestUrl) {
+            qrUri += `&url=${encodeURIComponent(ingestUrl)}`;
+        }
+        if (data.device_id) {
+            qrUri += `&device_id=${encodeURIComponent(data.device_id)}`;
+        }
+        if (deviceLabel) {
+            qrUri += `&label=${encodeURIComponent(deviceLabel)}`;
+        }
+        qrUri += `&interval=${interval}&wifi=${wifiOnly ? '1' : '0'}`;
+        let qrSvg = '';
+        let qrWarning = '';
+        if (window.PhoneMonQR) {
+            try {
+                qrSvg = window.PhoneMonQR.renderSvg(qrUri, 212);
+            }
+            catch {
+                qrWarning = 'The pairing payload exceeds QR capacity. Use the manual token below.';
+            }
+        }
+        const encodedSummary = [
+            ingestUrl ? `URL: ${escapeHtml(ingestUrl)}` : null,
+            data.device_id ? `ID: ${escapeHtml(data.device_id)}` : null,
+            deviceLabel ? `Name: ${escapeHtml(deviceLabel)}` : null,
+            `Interval: ${interval}m`,
+            wifiOnly ? 'Wi-Fi only' : 'Any network'
+        ].filter((part) => part !== null).join(' • ');
+        const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
+        const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
+        pairingTokenBox.innerHTML =
+            qrBlock +
+                `<div class="token-meta">` +
+                `<p><strong>Scan in PhoneMon</strong> (expires ${escapeHtml(exp)}).</p>` +
+                qrWarningHtml +
+                `<p class="mono token-summary">${encodedSummary}</p>` +
+                `<p>Manual token fallback:</p>` +
+                `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
+                `</div>`;
+        pairingTokenBox.hidden = false;
     }
-    if (deviceLabel) {
-      qrUri += `&label=${encodeURIComponent(deviceLabel)}`;
+    catch {
+        showError('The dashboard failed to generate a pairing token.');
     }
-    qrUri += `&interval=${interval}&wifi=${wifiOnly ? '1' : '0'}`;
-    let qrSvg = '';
-    let qrWarning = '';
-    if (window.PhoneMonQR) {
-      try {
-        qrSvg = window.PhoneMonQR.renderSvg(qrUri, 212);
-      } catch (_) {
-        qrWarning = 'The pairing payload exceeds QR capacity. Use the manual token below.';
-      }
-    }
-    const encodedSummary = [
-      ingestUrl ? `URL: ${escapeHtml(ingestUrl)}` : null,
-      data.device_id ? `ID: ${escapeHtml(data.device_id)}` : null,
-      deviceLabel ? `Name: ${escapeHtml(deviceLabel)}` : null,
-      `Interval: ${interval}m`,
-      wifiOnly ? 'Wi-Fi only' : 'Any network'
-    ].filter(Boolean).join(' • ');
-    const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
-    const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
-    pairingTokenBox.innerHTML =
-      qrBlock +
-      `<div class="token-meta">` +
-      `<p><strong>Scan in PhoneMon</strong> (expires ${escapeHtml(exp)}).</p>` +
-      qrWarningHtml +
-      `<p class="mono token-summary">${encodedSummary}</p>` +
-      `<p>Manual token fallback:</p>` +
-      `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
-      `</div>`;
-    pairingTokenBox.hidden = false;
-  } catch (err) {
-    showError('The dashboard failed to generate a pairing token.');
-  }
 }
-
 async function generateUnlockQr(explicitDeviceId) {
-  const deviceId = typeof explicitDeviceId === 'string'
-    ? explicitDeviceId.trim()
-    : pairDeviceIdInput.value.trim();
-  try {
-    const res = await fetch('/api/v1/unlock/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id: deviceId })
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      showError(errBody.error || `The dashboard failed to generate an unlock QR code (HTTP ${res.status}).`);
-      return;
+    const deviceId = typeof explicitDeviceId === 'string'
+        ? explicitDeviceId.trim()
+        : pairDeviceIdInput.value.trim();
+    try {
+        const res = await fetch('/api/v1/unlock/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_id: deviceId })
+        });
+        if (!res.ok) {
+            const errBody = await parseErrorBody(res);
+            showError(errBody.error || `The dashboard failed to generate an unlock QR code (HTTP ${res.status}).`);
+            return;
+        }
+        const data = (await res.json());
+        syncErrorBanner();
+        const exp = new Date(data.expires_at_ms).toLocaleTimeString();
+        const scope = data.device_id ? `device ${escapeHtml(data.device_id)}` : 'any paired device';
+        const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(data.qr_uri, 212) : '';
+        pairingTokenBox.innerHTML =
+            `<div class="qr-frame">${qrSvg}</div>` +
+                `<div class="token-meta">` +
+                `<p><strong>Settings Unlock QR</strong> for ${scope} (expires ${escapeHtml(exp)}, 3-minute window).</p>` +
+                `<p>Scan this code in PhoneMon to unlock settings once. PhoneMon blocks reuse.</p>` +
+                `</div>`;
+        pairingTokenBox.hidden = false;
     }
-    const data = await res.json();
-    syncErrorBanner();
-    const exp = new Date(data.expires_at_ms).toLocaleTimeString();
-    const scope = data.device_id ? `device ${escapeHtml(data.device_id)}` : 'any paired device';
-    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(data.qr_uri, 212) : '';
-    pairingTokenBox.innerHTML =
-      `<div class="qr-frame">${qrSvg}</div>` +
-      `<div class="token-meta">` +
-      `<p><strong>Settings Unlock QR</strong> for ${scope} (expires ${escapeHtml(exp)}, 3-minute window).</p>` +
-      `<p>Scan this code in PhoneMon to unlock settings once. PhoneMon blocks reuse.</p>` +
-      `</div>`;
-    pairingTokenBox.hidden = false;
-  } catch (err) {
-    showError('The dashboard failed to generate an unlock QR code.');
-  }
+    catch {
+        showError('The dashboard failed to generate an unlock QR code.');
+    }
 }
-
 async function revokeDevicePairing(deviceId) {
-  try {
-    const res = await fetch(`/api/v1/devices/pairing?device_id=${encodeURIComponent(deviceId)}`, {
-      method: 'DELETE'
-    });
-    if (!res.ok) {
-      showError(`The dashboard failed to unpair the device (HTTP ${res.status}).`);
-      return;
+    try {
+        const res = await fetch(`/api/v1/devices/pairing?device_id=${encodeURIComponent(deviceId)}`, {
+            method: 'DELETE'
+        });
+        if (!res.ok) {
+            showError(`The dashboard failed to unpair the device (HTTP ${res.status}).`);
+            return;
+        }
+        syncErrorBanner();
+        await loadDirectory();
     }
-    syncErrorBanner();
-    await loadDirectory();
-  } catch (err) {
-    showError('The dashboard failed to unpair the device.');
-  }
+    catch {
+        showError('The dashboard failed to unpair the device.');
+    }
 }
-
 async function saveProfile() {
-  const profileId = profileIdInput.value.trim();
-  const displayName = profileNameInput.value.trim();
-  if (!profileId || !displayName) {
-    showError('Enter both a profile ID and a display name.');
-    return;
-  }
-  try {
-    const res = await fetch('/api/v1/profiles', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ profile_id: profileId, display_name: displayName })
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      showError(errBody.error || `The dashboard failed to save the profile (HTTP ${res.status}).`);
-      return;
+    const profileId = profileIdInput.value.trim();
+    const displayName = profileNameInput.value.trim();
+    if (!profileId || !displayName) {
+        showError('Enter both a profile ID and a display name.');
+        return;
     }
-    profileIdInput.value = '';
-    profileNameInput.value = '';
-    syncErrorBanner();
-    await loadDirectory();
-    await loadTimeline();
-  } catch (err) {
-    showError('The dashboard failed to save the profile.');
-  }
+    try {
+        const res = await fetch('/api/v1/profiles', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ profile_id: profileId, display_name: displayName })
+        });
+        if (!res.ok) {
+            const errBody = await parseErrorBody(res);
+            showError(errBody.error || `The dashboard failed to save the profile (HTTP ${res.status}).`);
+            return;
+        }
+        profileIdInput.value = '';
+        profileNameInput.value = '';
+        syncErrorBanner();
+        await loadDirectory();
+        await loadTimeline();
+    }
+    catch {
+        showError('The dashboard failed to save the profile.');
+    }
 }
-
 async function deleteProfile(profileId) {
-  try {
-    const res = await fetch(`/api/v1/profiles?profile_id=${encodeURIComponent(profileId)}`, {
-      method: 'DELETE'
-    });
-    if (!res.ok) {
-      showError(`The dashboard failed to delete the profile (HTTP ${res.status}).`);
-      return;
+    try {
+        const res = await fetch(`/api/v1/profiles?profile_id=${encodeURIComponent(profileId)}`, {
+            method: 'DELETE'
+        });
+        if (!res.ok) {
+            showError(`The dashboard failed to delete the profile (HTTP ${res.status}).`);
+            return;
+        }
+        syncErrorBanner();
+        await loadDirectory();
+        await loadTimeline();
     }
-    syncErrorBanner();
-    await loadDirectory();
-    await loadTimeline();
-  } catch (err) {
-    showError('The dashboard failed to delete the profile.');
-  }
+    catch {
+        showError('The dashboard failed to delete the profile.');
+    }
 }
-
 async function assignDeviceProfile(deviceId, profileId) {
-  try {
-    const res = await fetch('/api/v1/devices/profile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id: deviceId, profile_id: profileId })
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      showError(errBody.error || `The dashboard failed to assign the device (HTTP ${res.status}).`);
-      return;
+    try {
+        const res = await fetch('/api/v1/devices/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_id: deviceId, profile_id: profileId })
+        });
+        if (!res.ok) {
+            const errBody = await parseErrorBody(res);
+            showError(errBody.error || `The dashboard failed to assign the device (HTTP ${res.status}).`);
+            return;
+        }
+        syncErrorBanner();
+        await loadDirectory();
+        await loadTimeline();
     }
-    syncErrorBanner();
-    await loadDirectory();
-    await loadTimeline();
-  } catch (err) {
-    showError('The dashboard failed to assign the device.');
-  }
+    catch {
+        showError('The dashboard failed to assign the device.');
+    }
 }
-
 async function loadTimeline() {
-  const sel = parseSelection(deviceSelect.value);
-  if (!sel) {
+    const sel = parseSelection(deviceSelect.value);
+    if (!sel) {
+        if (timelineAbort) {
+            timelineAbort.abort();
+            timelineAbort = null;
+        }
+        clearSummary();
+        return;
+    }
+    renderHealthForSelection(sel);
+    const range = parseLocalDayRange(dateInput.value);
+    if (!range) {
+        showError('Select a valid date to load timeline data.');
+        return;
+    }
     if (timelineAbort) {
-      timelineAbort.abort();
-      timelineAbort = null;
+        timelineAbort.abort();
     }
-    clearSummary();
-    return;
-  }
-  renderHealthForSelection(sel);
-
-  const range = parseLocalDayRange(dateInput.value);
-  if (!range) {
-    showError('Select a valid date to load timeline data.');
-    return;
-  }
-
-  if (timelineAbort) {
-    timelineAbort.abort();
-  }
-  const controller = new AbortController();
-  timelineAbort = controller;
-
-  const bucket = bucketSelect.value;
-  const queryKey = sel.kind === 'profile' ? 'profile_id' : 'device_id';
-  const url =
-    `/api/v1/timeline?${queryKey}=${encodeURIComponent(sel.id)}` +
-    `&start_ms=${range.start}&end_ms=${range.end}&bucket_minutes=${encodeURIComponent(bucket)}`;
-
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) {
-      showError(`The dashboard failed to load timeline data (HTTP ${res.status}).`);
-      return;
+    const controller = new AbortController();
+    timelineAbort = controller;
+    const bucket = bucketSelect.value;
+    const queryKey = sel.kind === 'profile' ? 'profile_id' : 'device_id';
+    const url = `/api/v1/timeline?${queryKey}=${encodeURIComponent(sel.id)}` +
+        `&start_ms=${range.start}&end_ms=${range.end}&bucket_minutes=${encodeURIComponent(bucket)}`;
+    try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) {
+            showError(`The dashboard failed to load timeline data (HTTP ${res.status}).`);
+            return;
+        }
+        const data = (await res.json());
+        syncErrorBanner();
+        renderSummary(data);
     }
-    const data = await res.json();
-    syncErrorBanner();
-    renderSummary(data);
-  } catch (err) {
-    if (err && err.name === 'AbortError') {
-      return;
+    catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+        }
+        showError('The dashboard failed to load timeline data. Check the server connection.');
     }
-    showError('The dashboard failed to load timeline data. Check the server connection.');
-  }
 }
-
 function renderAxisLabels(axis, buckets) {
-  axis.innerHTML = '';
-  if (!buckets || buckets.length === 0) {
-    return;
-  }
-  const ticks = Math.min(8, buckets.length);
-  for (let i = 0; i <= ticks; i++) {
-    const span = document.createElement('span');
-    if (i === ticks) {
-      span.textContent = fmtClock(buckets[buckets.length - 1].end_ms);
-    } else {
-      const idx = Math.floor((i * buckets.length) / ticks);
-      span.textContent = fmtClock(buckets[idx].start_ms);
+    axis.innerHTML = '';
+    if (buckets.length === 0) {
+        return;
     }
-    axis.appendChild(span);
-  }
+    const ticks = Math.min(8, buckets.length);
+    for (let i = 0; i <= ticks; i++) {
+        const span = document.createElement('span');
+        if (i === ticks) {
+            span.textContent = fmtClock(buckets[buckets.length - 1].end_ms);
+        }
+        else {
+            const idx = Math.floor((i * buckets.length) / ticks);
+            span.textContent = fmtClock(buckets[idx].start_ms);
+        }
+        axis.appendChild(span);
+    }
 }
-
 function clearSummary() {
-  document.getElementById('metricScreen').textContent = '--';
-  document.getElementById('metricForeground').textContent = '--';
-  document.getElementById('foregroundListTotal').textContent = '--';
-  document.getElementById('metricPip').textContent = '--';
-  document.getElementById('metricLocked').textContent = '--';
-  document.getElementById('metricHotspot').textContent = '--';
-  document.getElementById('metricHealth').textContent = '--';
-  document.getElementById('timeline').innerHTML = '';
-  document.getElementById('axisLabels').innerHTML = '';
-  document.getElementById('bucketDetail').textContent = DEFAULT_BUCKET_DETAIL;
-  document.getElementById('appTableWrap').innerHTML = '';
-  document.getElementById('pipTableWrap').innerHTML = '';
-  document.getElementById('lockedTableWrap').innerHTML = '';
-  document.getElementById('sessionListWrap').innerHTML = '';
-  document.getElementById('hotspotTableWrap').innerHTML = '';
+    requireElement('metricScreen').textContent = '--';
+    requireElement('metricForeground').textContent = '--';
+    requireElement('foregroundListTotal').textContent = '--';
+    requireElement('metricPip').textContent = '--';
+    requireElement('metricLocked').textContent = '--';
+    requireElement('metricHotspot').textContent = '--';
+    requireElement('metricHealth').textContent = '--';
+    requireElement('timeline').innerHTML = '';
+    requireElement('axisLabels').innerHTML = '';
+    requireElement('bucketDetail').textContent = DEFAULT_BUCKET_DETAIL;
+    requireElement('appTableWrap').innerHTML = '';
+    requireElement('pipTableWrap').innerHTML = '';
+    requireElement('lockedTableWrap').innerHTML = '';
+    requireElement('sessionListWrap').innerHTML = '';
+    requireElement('hotspotTableWrap').innerHTML = '';
 }
-
 function renderSummary(data) {
-  document.getElementById('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
-  document.getElementById('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
-  document.getElementById('foregroundListTotal').textContent = fmtDuration(data.total_foreground_ms);
-  document.getElementById('metricPip').textContent = fmtDuration(data.total_pip_ms);
-  document.getElementById('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
-  document.getElementById('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
-  document.getElementById('metricHealth').textContent =
-    `${data.total_heartbeats || 0} / ${data.total_server_checkins || 0}`;
-
-  const timeline = document.getElementById('timeline');
-  const axis = document.getElementById('axisLabels');
-  const detail = document.getElementById('bucketDetail');
-  timeline.innerHTML = '';
-  detail.textContent = DEFAULT_BUCKET_DETAIL;
-
-  const buckets = data.buckets || [];
-  const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
-
-  buckets.forEach((b) => {
-    const col = document.createElement('div');
-    col.className = 'bar-col';
-    col.setAttribute('tabindex', '0');
-    col.setAttribute('role', 'button');
-    col.setAttribute('aria-label', `${fmtClock(b.start_ms)} to ${fmtClock(b.end_ms)}`);
-
-    const bucketWidthMs = Math.max(1, (b.end_ms - b.start_ms) || defaultBucketWidthMs);
-    const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
-    const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
-    const pipPct = Math.min(100, ((b.pip_ms || 0) / bucketWidthMs) * 100);
-    const screenPct = Math.min(100, (screenMs / bucketWidthMs) * 100);
-    const hotspotPct = Math.min(100, ((b.hotspot_ms || 0) / bucketWidthMs) * 100);
-
-    // Stack hotspot, locked media, PiP, and screen usage (capped at 100% height).
-    const totalPct = screenPct + pipPct + lockedPct + hotspotPct;
-    const scale = totalPct > 100 ? 100 / totalPct : 1;
-
-    if (b.server_checkin_count > 0) {
-      const dot = document.createElement('div');
-      dot.className = 'checkin-dot';
-      dot.title = `${b.server_checkin_count} live server check-in(s)`;
-      col.appendChild(dot);
-    }
-    if (hotspotPct > 0) {
-      const seg = document.createElement('div');
-      seg.className = 'bar-seg seg-hotspot';
-      seg.style.height = `${hotspotPct * scale}%`;
-      col.appendChild(seg);
-    }
-    if (lockedPct > 0) {
-      const seg = document.createElement('div');
-      seg.className = 'bar-seg seg-locked';
-      seg.style.height = `${lockedPct * scale}%`;
-      col.appendChild(seg);
-    }
-    if (pipPct > 0) {
-      const seg = document.createElement('div');
-      seg.className = 'bar-seg seg-pip';
-      seg.style.height = `${pipPct * scale}%`;
-      col.appendChild(seg);
-    }
-    if (screenPct > 0) {
-      const seg = document.createElement('div');
-      seg.className = 'bar-seg seg-screen';
-      seg.style.height = `${screenPct * scale}%`;
-      col.appendChild(seg);
-    }
-    const statusStrip = document.createElement('div');
-    const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
-    statusStrip.className = `status-bar status-${st}`;
-    col.appendChild(statusStrip);
-
-    const showDetail = () => {
-      const appList = Object.entries(b.apps || {})
-        .sort((a, c) => c[1] - a[1])
-        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-      const pipList = Object.entries(b.pip_apps || {})
-        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-      const lockedList = Object.entries(b.locked_apps || {})
-        .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
-      const disabledList = (b.disabled_permissions || []).map(escapeHtml).join(', ');
-      const statusText =
-        st === 'alive' ? 'Alive (all permissions OK)' :
-        st === 'degraded' ? `Permissions OFF (${disabledList})` :
-        'No heartbeat (offline, force-stopped, or uninstalled)';
-
-      detail.innerHTML =
-        `<strong>${fmtClock(b.start_ms)} - ${fmtClock(b.end_ms)}</strong> | ` +
-        `Status: <strong>${statusText}</strong> | ` +
-        `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}<br>` +
-        `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
-        `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)} | ` +
-        `Hotspot: ${fmtDuration(b.hotspot_ms)}` +
-        (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
-        (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
-        (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
-    };
-    col.addEventListener('mouseenter', showDetail);
-    col.addEventListener('click', showDetail);
-    col.addEventListener('focus', showDetail);
-    col.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        showDetail();
-      }
+    requireElement('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
+    requireElement('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
+    requireElement('foregroundListTotal').textContent = fmtDuration(data.total_foreground_ms);
+    requireElement('metricPip').textContent = fmtDuration(data.total_pip_ms);
+    requireElement('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
+    requireElement('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
+    requireElement('metricHealth').textContent =
+        `${data.total_heartbeats || 0} / ${data.total_server_checkins || 0}`;
+    const timeline = requireElement('timeline');
+    const axis = requireElement('axisLabels');
+    const detail = requireElement('bucketDetail');
+    timeline.innerHTML = '';
+    detail.textContent = DEFAULT_BUCKET_DETAIL;
+    const buckets = data.buckets ?? [];
+    const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
+    buckets.forEach((b) => {
+        const col = document.createElement('div');
+        col.className = 'bar-col';
+        col.setAttribute('tabindex', '0');
+        col.setAttribute('role', 'button');
+        col.setAttribute('aria-label', `${fmtClock(b.start_ms)} to ${fmtClock(b.end_ms)}`);
+        const bucketWidthMs = Math.max(1, (b.end_ms - b.start_ms) || defaultBucketWidthMs);
+        const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
+        const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
+        const pipPct = Math.min(100, ((b.pip_ms || 0) / bucketWidthMs) * 100);
+        const screenPct = Math.min(100, (screenMs / bucketWidthMs) * 100);
+        const hotspotPct = Math.min(100, ((b.hotspot_ms || 0) / bucketWidthMs) * 100);
+        // Stack hotspot, locked media, PiP, and screen usage (capped at 100% height).
+        const totalPct = screenPct + pipPct + lockedPct + hotspotPct;
+        const scale = totalPct > 100 ? 100 / totalPct : 1;
+        if (b.server_checkin_count > 0) {
+            const dot = document.createElement('div');
+            dot.className = 'checkin-dot';
+            dot.title = `${b.server_checkin_count} live server check-in(s)`;
+            col.appendChild(dot);
+        }
+        if (hotspotPct > 0) {
+            const seg = document.createElement('div');
+            seg.className = 'bar-seg seg-hotspot';
+            seg.style.height = `${hotspotPct * scale}%`;
+            col.appendChild(seg);
+        }
+        if (lockedPct > 0) {
+            const seg = document.createElement('div');
+            seg.className = 'bar-seg seg-locked';
+            seg.style.height = `${lockedPct * scale}%`;
+            col.appendChild(seg);
+        }
+        if (pipPct > 0) {
+            const seg = document.createElement('div');
+            seg.className = 'bar-seg seg-pip';
+            seg.style.height = `${pipPct * scale}%`;
+            col.appendChild(seg);
+        }
+        if (screenPct > 0) {
+            const seg = document.createElement('div');
+            seg.className = 'bar-seg seg-screen';
+            seg.style.height = `${screenPct * scale}%`;
+            col.appendChild(seg);
+        }
+        const statusStrip = document.createElement('div');
+        const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
+        statusStrip.className = `status-bar status-${st}`;
+        col.appendChild(statusStrip);
+        const showDetail = () => {
+            const appList = Object.entries(b.apps ?? {})
+                .sort((a, c) => c[1] - a[1])
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const pipList = Object.entries(b.pip_apps ?? {})
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const lockedList = Object.entries(b.locked_apps ?? {})
+                .map(([k, v]) => `${escapeHtml(k)} (${fmtDuration(v)})`).join(', ');
+            const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
+            const statusText = st === 'alive' ? 'Alive (all permissions OK)' :
+                st === 'degraded' ? `Permissions OFF (${disabledList})` :
+                    'No heartbeat (offline, force-stopped, or uninstalled)';
+            detail.innerHTML =
+                `<strong>${fmtClock(b.start_ms)} - ${fmtClock(b.end_ms)}</strong> | ` +
+                    `Status: <strong>${statusText}</strong> | ` +
+                    `Local heartbeats: ${b.heartbeat_count || 0} | Live check-ins: ${b.server_checkin_count || 0}<br>` +
+                    `Screen: ${fmtDuration(b.screen_on_ms)} | Foreground: ${fmtDuration(b.foreground_ms)} | ` +
+                    `PiP: ${fmtDuration(b.pip_ms)} | Locked media: ${fmtDuration(b.locked_media_ms)} | ` +
+                    `Hotspot: ${fmtDuration(b.hotspot_ms)}` +
+                    (appList ? `<br>Apps: <span class="mono">${appList}</span>` : '') +
+                    (pipList ? `<br>PiP: <span class="mono">${pipList}</span>` : '') +
+                    (lockedList ? `<br>Locked media: <span class="mono">${lockedList}</span>` : '');
+        };
+        col.addEventListener('mouseenter', showDetail);
+        col.addEventListener('click', showDetail);
+        col.addEventListener('focus', showDetail);
+        col.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                showDetail();
+            }
+        });
+        timeline.appendChild(col);
     });
-    timeline.appendChild(col);
-  });
-
-  renderAxisLabels(axis, buckets);
-
-  renderAppTotalsTable('appTableWrap', data.app_totals);
-  renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
-    `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
-    `<div class="app-cell" title="${escapeHtml(r.under_package || 'Home / System')}"><div class="app-title">${escapeHtml(r.under_app_label || 'Home / System')}</div></div>`,
-    `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
-  ]);
-  renderTable('lockedTableWrap', data.locked_media_totals, ['Media App', 'Output', 'Duration'], (r) => [
-    `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
-    escapeHtml(r.audio_output),
-    `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
-  ]);
-
-  const combined = [
-    ...(data.pip_sessions || []).map((s) => ({
-      start: s.start_ms,
-      end: s.end_ms,
-      kind: 'PiP',
-      desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || 'Home'} (${s.source})`
-    })),
-    ...(data.locked_media_sessions || []).map((s) => {
-      const trackParts = [s.media_title, s.media_artist].filter(Boolean);
-      const trackLabel = trackParts.length > 0 ? `: ${trackParts.join(' — ')}` : '';
-      return {
-        start: s.start_ms,
-        end: s.end_ms,
-        kind: 'Locked',
-        desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`
-      };
-    })
-  ].sort((a, b) => b.start - a.start).slice(0, 30);
-
-  renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
-    `${fmtClock(r.start)}-${fmtClock(r.end)}`,
-    escapeHtml(r.kind),
-    escapeHtml(r.desc),
-    fmtDuration(r.end - r.start)
-  ]);
-
-  const hotspots = (data.hotspot_sessions || []).slice().sort((a, b) => b.start_ms - a.start_ms);
-  renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
-    `${fmtClock(h.start_ms)}-${fmtClock(h.end_ms)}`,
-    escapeHtml(h.source),
-    fmtDuration(h.end_ms - h.start_ms)
-  ]);
+    renderAxisLabels(axis, buckets);
+    renderAppTotalsTable('appTableWrap', data.app_totals);
+    renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
+        `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
+        `<div class="app-cell" title="${escapeHtml(r.under_package || 'Home / System')}"><div class="app-title">${escapeHtml(r.under_app_label || 'Home / System')}</div></div>`,
+        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
+    ]);
+    renderTable('lockedTableWrap', data.locked_media_totals, ['Media App', 'Output', 'Duration'], (r) => [
+        `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
+        escapeHtml(r.audio_output),
+        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
+    ]);
+    const combined = [
+        ...(data.pip_sessions ?? []).map((s) => ({
+            start: s.start_ms,
+            end: s.end_ms,
+            kind: 'PiP',
+            desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || 'Home'} (${s.source})`
+        })),
+        ...(data.locked_media_sessions ?? []).map((s) => {
+            const trackParts = [s.media_title, s.media_artist].filter((p) => Boolean(p));
+            const trackLabel = trackParts.length > 0 ? `: ${trackParts.join(' — ')}` : '';
+            return {
+                start: s.start_ms,
+                end: s.end_ms,
+                kind: 'Locked',
+                desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`
+            };
+        })
+    ].sort((a, b) => b.start - a.start).slice(0, 30);
+    renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
+        `${fmtClock(r.start)}-${fmtClock(r.end)}`,
+        escapeHtml(r.kind),
+        escapeHtml(r.desc),
+        fmtDuration(r.end - r.start)
+    ]);
+    const hotspots = (data.hotspot_sessions ?? []).slice().sort((a, b) => b.start_ms - a.start_ms);
+    renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
+        `${fmtClock(h.start_ms)}-${fmtClock(h.end_ms)}`,
+        escapeHtml(h.source),
+        fmtDuration(h.end_ms - h.start_ms)
+    ]);
 }
-
 function renderAppTotalsTable(targetId, rows) {
-  const wrap = document.getElementById(targetId);
-  if (!rows || rows.length === 0) {
-    wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
-    return;
-  }
-  const trs = rows.map((r) => {
-    const label = escapeHtml(r.app_label || r.package_name);
-    const pkg = escapeHtml(r.package_name);
-    return (
-      `<tr>` +
-      `<td><div class="app-cell" title="${pkg}">` +
-      `<div class="app-title">${label}</div>` +
-      `<div class="app-pkg">${pkg}</div>` +
-      `</div></td>` +
-      `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
-      `</tr>`
-    );
-  }).join('');
-  wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
+    const wrap = requireElement(targetId);
+    if (!rows || rows.length === 0) {
+        wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+        return;
+    }
+    const trs = rows.map((r) => {
+        const label = escapeHtml(r.app_label || r.package_name);
+        const pkg = escapeHtml(r.package_name);
+        return (`<tr>` +
+            `<td><div class="app-cell" title="${pkg}">` +
+            `<div class="app-title">${label}</div>` +
+            `<div class="app-pkg">${pkg}</div>` +
+            `</div></td>` +
+            `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
+            `</tr>`);
+    }).join('');
+    wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
 }
-
 function renderTable(targetId, rows, headers, mapRow) {
-  const wrap = document.getElementById(targetId);
-  if (!rows || rows.length === 0) {
-    wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
-    return;
-  }
-  const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
-  const trs = rows.map((r) => `<tr>${mapRow(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
-  wrap.innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+    const wrap = requireElement(targetId);
+    if (!rows || rows.length === 0) {
+        wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+        return;
+    }
+    const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
+    const trs = rows.map((r) => `<tr>${mapRow(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
+    wrap.innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
 }
-
 dateInput.value = todayLocalISO();
 if (pairIngestUrlInput) {
-  try {
-    const savedUrl = localStorage.getItem('phonemon_pair_ingest_url');
-    if (savedUrl) pairIngestUrlInput.value = savedUrl;
-  } catch (_) {
-    // Ignore storage errors.
-  }
+    try {
+        const savedUrl = localStorage.getItem('phonemon_pair_ingest_url');
+        if (savedUrl)
+            pairIngestUrlInput.value = savedUrl;
+    }
+    catch {
+        // Ignore storage errors in restricted browsers.
+    }
 }
-deviceSelect.addEventListener('change', loadTimeline);
-dateInput.addEventListener('change', loadTimeline);
-bucketSelect.addEventListener('change', loadTimeline);
-saveProfileBtn.addEventListener('click', saveProfile);
-generateTokenBtn.addEventListener('click', generatePairingToken);
-generateUnlockBtn.addEventListener('click', () => generateUnlockQr());
-refreshBtn.addEventListener('click', async () => {
-  await loadDirectory();
-  await loadTimeline();
+deviceSelect.addEventListener('change', () => {
+    void loadTimeline();
 });
-
-(async () => {
-  await loadDirectory();
-  await loadTimeline();
+dateInput.addEventListener('change', () => {
+    void loadTimeline();
+});
+bucketSelect.addEventListener('change', () => {
+    void loadTimeline();
+});
+saveProfileBtn.addEventListener('click', () => {
+    void saveProfile();
+});
+generateTokenBtn.addEventListener('click', () => {
+    void generatePairingToken();
+});
+generateUnlockBtn.addEventListener('click', () => {
+    void generateUnlockQr();
+});
+refreshBtn.addEventListener('click', () => {
+    void (async () => {
+        await loadDirectory();
+        await loadTimeline();
+    })();
+});
+void (async () => {
+    await loadDirectory();
+    await loadTimeline();
 })();

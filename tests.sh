@@ -12,6 +12,13 @@ echo "=== 1. Go unit and mTLS integration tests (-race) ==="
   go test -race -count=1 -v ./...
 )
 
+echo "=== 1b. TypeScript dashboard typecheck ==="
+if command -v tsc >/dev/null 2>&1; then
+  tsc --noEmit -p "$ROOT_DIR/server/internal/web/tsconfig.json"
+else
+  echo "Skipping TypeScript check: tsc not found."
+fi
+
 echo "=== 2. Android unit and mTLS tests ==="
 if [[ -x "$ROOT_DIR/android/gradlew" ]]; then
   (
