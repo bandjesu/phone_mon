@@ -10,6 +10,7 @@ const deviceSelect = requireElement('deviceSelect');
 const prevDayBtn = requireElement('prevDayBtn');
 const dateInput = requireElement('dateInput');
 const nextDayBtn = requireElement('nextDayBtn');
+const todayBtn = requireElement('todayBtn');
 const rangeSelect = requireElement('rangeSelect');
 const bucketSelect = requireElement('bucketSelect');
 const autoRefreshSelect = document.getElementById('autoRefreshSelect');
@@ -38,7 +39,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl } = H;
+const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -261,9 +262,11 @@ function fmtDateTime(ms, includeDate) {
 function syncDayNavButtons() {
     const today = todayLocalISO();
     dateInput.max = today;
-    const atOrPastToday = dateInput.value >= today;
+    const atOrPastToday = !dateInput.value || dateInput.value >= today;
     nextDayBtn.disabled = atOrPastToday;
     nextDayBtn.title = atOrPastToday ? 'Already on today' : 'Next day';
+    todayBtn.disabled = dateInput.value === today;
+    todayBtn.title = dateInput.value === today ? 'Already on today' : 'Jump to today';
 }
 function showError(msg) {
     errorBanner.textContent = msg;
@@ -1271,7 +1274,19 @@ function renderSummary(data) {
         const showDetail = () => {
             selectBucket(idx);
         };
-        col.addEventListener('mouseenter', showDetail);
+        col.addEventListener('mouseenter', () => {
+            const nowMs = Date.now();
+            if (isEmptyFutureBucket(b, nowMs)) {
+                if (selectedIdx < 0) {
+                    const lastRealIdx = findLastNonFutureBucketIndex(buckets, nowMs);
+                    if (lastRealIdx >= 0) {
+                        selectBucket(lastRealIdx);
+                    }
+                }
+                return;
+            }
+            selectBucket(idx);
+        });
         col.addEventListener('click', showDetail);
         col.addEventListener('focus', showDetail);
         col.addEventListener('keydown', (ev) => {
@@ -1496,6 +1511,16 @@ bindDayHoldButton(nextDayBtn, () => {
     syncDayNavButtons();
     void loadTimeline();
     return true;
+});
+todayBtn.addEventListener('click', () => {
+    pendingPeriodNav = null;
+    stopPeriodHold();
+    const today = todayLocalISO();
+    if (dateInput.value === today)
+        return;
+    dateInput.value = today;
+    syncDayNavButtons();
+    void loadTimeline();
 });
 dateInput.addEventListener('change', () => {
     pendingPeriodNav = null;

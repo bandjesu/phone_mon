@@ -277,6 +277,15 @@
         const exactIdx = buckets.findIndex((b) => b.start_ms === target.boundaryMs);
         return exactIdx >= 0 ? exactIdx : 0;
     }
+    function findLastNonFutureBucketIndex(buckets, nowMs = Date.now()) {
+        for (let i = buckets.length - 1; i >= 0; i--) {
+            const b = buckets[i];
+            if (b && b.start_ms <= nowMs) {
+                return i;
+            }
+        }
+        return -1;
+    }
     function getHoldRepeatTiming(kind, reducedMotion) {
         if (kind === 'day') {
             return {
@@ -286,7 +295,7 @@
         }
         return {
             initialDelayMs: 400,
-            repeatIntervalMs: reducedMotion ? 350 : 180
+            repeatIntervalMs: reducedMotion ? 350 : 100
         };
     }
     function shouldPersistPairIngestUrl(rawUrl, defaultUrl) {
@@ -304,6 +313,7 @@
         isEmptyFutureBucket,
         canStepForwardPeriod,
         findContiguousBucketIndex,
+        findLastNonFutureBucketIndex,
         getHoldRepeatTiming,
         escapeHtml,
         fmtDuration,

@@ -73,6 +73,7 @@ interface PhoneMonHelpersModule {
     nowMs?: number
   ): boolean;
   findContiguousBucketIndex(buckets: readonly BucketWindow[], target: PeriodNavTarget): number;
+  findLastNonFutureBucketIndex(buckets: readonly BucketWindow[], nowMs?: number): number;
   getHoldRepeatTiming(kind: 'day' | 'period', reducedMotion: boolean): HoldRepeatTiming;
   escapeHtml(str: string | number | null | undefined): string;
   fmtDuration(ms: number | undefined): string;
@@ -384,6 +385,16 @@ interface Window {
     return exactIdx >= 0 ? exactIdx : 0;
   }
 
+  function findLastNonFutureBucketIndex(buckets: readonly BucketWindow[], nowMs = Date.now()): number {
+    for (let i = buckets.length - 1; i >= 0; i--) {
+      const b = buckets[i];
+      if (b && b.start_ms <= nowMs) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   function getHoldRepeatTiming(kind: 'day' | 'period', reducedMotion: boolean): HoldRepeatTiming {
     if (kind === 'day') {
       return {
@@ -393,7 +404,7 @@ interface Window {
     }
     return {
       initialDelayMs: 400,
-      repeatIntervalMs: reducedMotion ? 350 : 180
+      repeatIntervalMs: reducedMotion ? 350 : 100
     };
   }
 
@@ -413,6 +424,7 @@ interface Window {
     isEmptyFutureBucket,
     canStepForwardPeriod,
     findContiguousBucketIndex,
+    findLastNonFutureBucketIndex,
     getHoldRepeatTiming,
     escapeHtml,
     fmtDuration,

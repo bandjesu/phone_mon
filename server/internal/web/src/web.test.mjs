@@ -286,8 +286,28 @@ test('findContiguousBucketIndex selects exact prior or next period across day ro
   assert.equal(H.findContiguousBucketIndex([], { mode: 'prev', boundaryMs: 1000 }), -1);
 });
 
+test('findLastNonFutureBucketIndex returns the last bucket starting at or before now', () => {
+  const now = 5000;
+  assert.equal(
+    H.findLastNonFutureBucketIndex(
+      [
+        { start_ms: 1000, end_ms: 2000 },
+        { start_ms: 4000, end_ms: 6000 },
+        { start_ms: 6000, end_ms: 8000 }
+      ],
+      now
+    ),
+    1
+  );
+  assert.equal(
+    H.findLastNonFutureBucketIndex([{ start_ms: 6000, end_ms: 8000 }], now),
+    -1
+  );
+  assert.equal(H.findLastNonFutureBucketIndex([], now), -1);
+});
+
 test('getHoldRepeatTiming returns accessible standard and reduced-motion intervals', () => {
-  assert.deepEqual({ ...H.getHoldRepeatTiming('period', false) }, { initialDelayMs: 400, repeatIntervalMs: 180 });
+  assert.deepEqual({ ...H.getHoldRepeatTiming('period', false) }, { initialDelayMs: 400, repeatIntervalMs: 100 });
   assert.deepEqual({ ...H.getHoldRepeatTiming('period', true) }, { initialDelayMs: 400, repeatIntervalMs: 350 });
   assert.deepEqual({ ...H.getHoldRepeatTiming('day', false) }, { initialDelayMs: 400, repeatIntervalMs: 350 });
   assert.deepEqual({ ...H.getHoldRepeatTiming('day', true) }, { initialDelayMs: 400, repeatIntervalMs: 500 });

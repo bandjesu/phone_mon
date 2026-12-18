@@ -187,6 +187,7 @@ const deviceSelect = requireElement<HTMLSelectElement>('deviceSelect');
 const prevDayBtn = requireElement<HTMLButtonElement>('prevDayBtn');
 const dateInput = requireElement<HTMLInputElement>('dateInput');
 const nextDayBtn = requireElement<HTMLButtonElement>('nextDayBtn');
+const todayBtn = requireElement<HTMLButtonElement>('todayBtn');
 const rangeSelect = requireElement<HTMLSelectElement>('rangeSelect');
 const bucketSelect = requireElement<HTMLSelectElement>('bucketSelect');
 const autoRefreshSelect = document.getElementById('autoRefreshSelect') as HTMLSelectElement | null;
@@ -224,6 +225,7 @@ const {
   isEmptyFutureBucket,
   canStepForwardPeriod,
   findContiguousBucketIndex,
+  findLastNonFutureBucketIndex,
   getHoldRepeatTiming,
   escapeHtml,
   fmtDuration,
@@ -471,9 +473,11 @@ function fmtDateTime(ms: number, includeDate: boolean): string {
 function syncDayNavButtons(): void {
   const today = todayLocalISO();
   dateInput.max = today;
-  const atOrPastToday = dateInput.value >= today;
+  const atOrPastToday = !dateInput.value || dateInput.value >= today;
   nextDayBtn.disabled = atOrPastToday;
   nextDayBtn.title = atOrPastToday ? 'Already on today' : 'Next day';
+  todayBtn.disabled = dateInput.value === today;
+  todayBtn.title = dateInput.value === today ? 'Already on today' : 'Jump to today';
 }
 
 function showError(msg: string): void {
@@ -1520,7 +1524,19 @@ function renderSummary(data: TimelineSummary): void {
     const showDetail = (): void => {
       selectBucket(idx);
     };
-    col.addEventListener('mouseenter', showDetail);
+    col.addEventListener('mouseenter', () => {
+      const nowMs = Date.now();
+      if (isEmptyFutureBucket(b, nowMs)) {
+        if (selectedIdx < 0) {
+          const lastRealIdx = findLastNonFutureBucketIndex(buckets, nowMs);
+          if (lastRealIdx >= 0) {
+            selectBucket(lastRealIdx);
+          }
+        }
+        return;
+      }
+      selectBucket(idx);
+    });
     col.addEventListener('click', showDetail);
     col.addEventListener('focus', showDetail);
     col.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -1763,6 +1779,15 @@ bindDayHoldButton(nextDayBtn, () => {
   syncDayNavButtons();
   void loadTimeline();
   return true;
+});
+todayBtn.addEventListener('click', () => {
+  pendingPeriodNav = null;
+  stopPeriodHold();
+  const today = todayLocalISO();
+  if (dateInput.value === today) return;
+  dateInput.value = today;
+  syncDayNavButtons();
+  void loadTimeline();
 });
 dateInput.addEventListener('change', () => {
   pendingPeriodNav = null;
