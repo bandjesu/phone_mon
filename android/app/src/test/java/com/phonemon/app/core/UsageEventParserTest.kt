@@ -290,10 +290,10 @@ class UsageEventParserTest {
         assertEquals(bootMs + 10_000L, spotify.startMs)
         assertEquals(bootMs + 40_000L, spotify.endMs)
 
-        // Screen session starts at bootMs, not at the pre-reboot window end.
+        // Screen session starts at bootMs and closes at Spotify pause (no app active afterward).
         val screen = w2.sessions.first { it.category == "screen_on" }
         assertEquals(bootMs, screen.startMs)
-        assertEquals(bootMs + 60_000L, screen.endMs)
+        assertEquals(bootMs + 40_000L, screen.endMs)
     }
 
     @Test
@@ -533,5 +533,63 @@ class UsageEventParserTest {
         val fgSessions = overnightPluggedIn.sessions.filter { it.category == "foreground" }
         assertEquals(1, fgSessions.size)
         assertEquals(600_000L, fgSessions[0].endMs - fgSessions[0].startMs)
+    }
+
+    @Test
+    fun closesScreenOnAtLastActivityPauseWhenPluggedInOmitsScreenOff() {
+        // User uses WhatsApp for 10m, pauses it, and plugs the phone in for 6 hours with no SCREEN_NON_INTERACTIVE.
+        val events = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
+            UsageEventParser.RawUsageEvent(base + 1_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+            UsageEventParser.RawUsageEvent(base + 601_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main"),
+            // Charging screensaver / delayed screen-off arrives 6 hours later.
+            UsageEventParser.RawUsageEvent(base + 6 * hourMs, "android", UsageEventParser.EVENT_SCREEN_NON_INTERACTIVE)
+        )
+        val result = UsageEventParser.parseIncremental(
+            events = events,
+            windowEndMs = base + 6 * hourMs + 60_000L,
+            previousStateJson = null,
+            isScreenInteractive = true
+        )
+
+        val screen = result.sessions.filter { it.category == "screen_on" }
+        assertEquals(1, screen.size)
+        assertEquals(base, screen[0].startMs)
+        assertEquals(base + 601_000L, screen[0].endMs)
+    }
+
+    @Test
+    fun bridgesShortAppSwitchAcrossWindowBoundaryWithinGraceWindow() {
+        val w1End = base + 120_000L
+        val w2End = base + 240_000L
+
+        // WhatsApp pauses 20s before w1End; Chrome resumes 15s after w1End (35s gap <= 60s grace).
+        val w1 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+                UsageEventParser.RawUsageEvent(w1End - 20_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main")
+            ),
+            windowEndMs = w1End,
+            previousStateJson = null,
+            isScreenInteractive = true
+        )
+        val w1Screen = w1.sessions.filter { it.category == "screen_on" }
+        assertEquals(1, w1Screen.size)
+        assertEquals(base, w1Screen[0].startMs)
+        assertEquals(w1End - 20_000L, w1Screen[0].endMs)
+
+        val w2 = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(w1End + 15_000L, "com.android.chrome", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+                UsageEventParser.RawUsageEvent(w1End + 75_000L, "com.android.chrome", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main")
+            ),
+            windowEndMs = w2End,
+            previousStateJson = w1.nextStateJson,
+            isScreenInteractive = true
+        )
+        val w2Screen = w2.sessions.filter { it.category == "screen_on" }
+        assertEquals(1, w2Screen.size)
+        assertEquals(w1End - 20_000L, w2Screen[0].startMs)
+        assertEquals(w1End + 75_000L, w2Screen[0].endMs)
     }
 }
