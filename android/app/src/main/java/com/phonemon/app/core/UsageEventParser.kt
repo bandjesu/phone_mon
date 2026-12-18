@@ -15,6 +15,7 @@ object UsageEventParser {
     const val EVENT_SCREEN_INTERACTIVE = 15
     const val EVENT_SCREEN_NON_INTERACTIVE = 16
     const val EVENT_KEYGUARD_SHOWN = 17
+    const val EVENT_KEYGUARD_HIDDEN = 18
     const val EVENT_ACTIVITY_STOPPED = 23
     const val EVENT_DEVICE_SHUTDOWN = 26
     const val EVENT_DEVICE_STARTUP = 27
@@ -59,15 +60,17 @@ object UsageEventParser {
     ): IncrementalResult {
         val activeApps = mutableMapOf<String, ActiveAppState>()
         var screenStartMs: Long? = null
+        var screenUnlocked = false
 
-        restoreState(previousStateJson, activeApps) { restoredScreenStart ->
+        restoreState(previousStateJson, activeApps) { restoredScreenStart, restoredUnlocked ->
             screenStartMs = restoredScreenStart
+            screenUnlocked = restoredUnlocked
         }
 
         if (events.isEmpty() && activeApps.isEmpty() && screenStartMs == null) {
             return IncrementalResult(
                 sessions = emptyList(),
-                nextStateJson = serializeState(activeApps, screenStartMs)
+                nextStateJson = serializeState(activeApps, screenStartMs, screenUnlocked)
             )
         }
 
@@ -103,27 +106,43 @@ object UsageEventParser {
                     // Discard open carry-over state without emitting across an unknown power-off gap.
                     activeApps.clear()
                     screenStartMs = null
+                    screenUnlocked = false
                     lastInteractiveEventTs = null
                 }
-                EVENT_SCREEN_INTERACTIVE -> {
+                EVENT_KEYGUARD_HIDDEN -> {
+                    screenUnlocked = true
                     lastInteractiveEventTs = ev.timestampMs
                     val currentScreen = screenStartMs
                     if (currentScreen == null || ev.timestampMs < currentScreen) {
                         screenStartMs = ev.timestampMs
                     }
                 }
+                EVENT_SCREEN_INTERACTIVE -> {
+                    // Ignore screen-interactive wakes while locked (charging screensaver, plug-in
+                    // wake, or lock-screen notifications) so plugged-in time is not counted as screen time.
+                    if (screenUnlocked) {
+                        lastInteractiveEventTs = ev.timestampMs
+                        val currentScreen = screenStartMs
+                        if (currentScreen == null || ev.timestampMs < currentScreen) {
+                            screenStartMs = ev.timestampMs
+                        }
+                    }
+                }
                 EVENT_SCREEN_NON_INTERACTIVE, EVENT_DEVICE_SHUTDOWN -> {
                     lastInteractiveEventTs = ev.timestampMs
+                    screenUnlocked = false
                     closeAllApps(ev.timestampMs)
                     closeScreen(ev.timestampMs)
                 }
                 EVENT_KEYGUARD_SHOWN -> {
                     lastInteractiveEventTs = ev.timestampMs
+                    screenUnlocked = false
                     closeAllApps(ev.timestampMs)
                     closeScreen(ev.timestampMs)
                 }
                 EVENT_ACTIVITY_RESUMED -> {
                     lastInteractiveEventTs = ev.timestampMs
+                    screenUnlocked = true
                     if (ev.packageName.isNotBlank()) {
                         val state = activeApps.getOrPut(ev.packageName) {
                             ActiveAppState(startMs = ev.timestampMs)
@@ -173,6 +192,7 @@ object UsageEventParser {
             if (!isScreenInteractive) {
                 // Close open intervals at the last interactive event when the screen is off or locked.
                 // Do not extend them across idle windows.
+                screenUnlocked = false
                 val closeTs = lastInteractiveEventTs
                 if (closeTs != null) {
                     closeAllApps(closeTs)
@@ -204,7 +224,7 @@ object UsageEventParser {
 
         return IncrementalResult(
             sessions = result,
-            nextStateJson = serializeState(activeApps, screenStartMs)
+            nextStateJson = serializeState(activeApps, screenStartMs, screenUnlocked)
         )
     }
 
@@ -213,29 +233,33 @@ object UsageEventParser {
             EVENT_ACTIVITY_PAUSED -> 0
             EVENT_ACTIVITY_STOPPED -> 1
             EVENT_DEVICE_STARTUP -> 2
-            EVENT_SCREEN_INTERACTIVE -> 3
-            EVENT_ACTIVITY_RESUMED -> 4
-            EVENT_KEYGUARD_SHOWN -> 5
-            EVENT_SCREEN_NON_INTERACTIVE -> 6
-            EVENT_DEVICE_SHUTDOWN -> 7
-            else -> 8
+            EVENT_KEYGUARD_HIDDEN -> 3
+            EVENT_SCREEN_INTERACTIVE -> 4
+            EVENT_ACTIVITY_RESUMED -> 5
+            EVENT_KEYGUARD_SHOWN -> 6
+            EVENT_SCREEN_NON_INTERACTIVE -> 7
+            EVENT_DEVICE_SHUTDOWN -> 8
+            else -> 9
         }
     }
 
     private fun restoreState(
         previousStateJson: String?,
         activeApps: MutableMap<String, ActiveAppState>,
-        onScreenStart: (Long?) -> Unit
+        onScreenState: (Long?, Boolean) -> Unit
     ) {
         if (previousStateJson.isNullOrBlank()) return
         try {
             val root = JSONObject(previousStateJson)
+            var restoredScreenStart: Long? = null
             if (root.has("screen_start_ms") && !root.isNull("screen_start_ms")) {
                 val screenStart = root.optLong("screen_start_ms", -1L)
                 if (screenStart > 0L) {
-                    onScreenStart(screenStart)
+                    restoredScreenStart = screenStart
                 }
             }
+            val restoredUnlocked = root.optBoolean("screen_unlocked", restoredScreenStart != null)
+            onScreenState(restoredScreenStart, restoredUnlocked)
             val appsObj = root.optJSONObject("active_apps") ?: return
             val keys = appsObj.keys()
             while (keys.hasNext()) {
@@ -266,13 +290,14 @@ object UsageEventParser {
         } catch (_: JSONException) {
             // Reset to empty state when stored carry-over JSON is malformed.
             activeApps.clear()
-            onScreenStart(null)
+            onScreenState(null, false)
         }
     }
 
     private fun serializeState(
         activeApps: Map<String, ActiveAppState>,
-        screenStartMs: Long?
+        screenStartMs: Long?,
+        screenUnlocked: Boolean
     ): String {
         val root = JSONObject()
         if (screenStartMs != null) {
@@ -280,6 +305,7 @@ object UsageEventParser {
         } else {
             root.put("screen_start_ms", JSONObject.NULL)
         }
+        root.put("screen_unlocked", screenUnlocked)
         val appsObj = JSONObject()
         for ((pkg, state) in activeApps) {
             val classesArr = JSONArray()

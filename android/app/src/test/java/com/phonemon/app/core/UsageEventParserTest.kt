@@ -13,6 +13,7 @@ class UsageEventParserTest {
     fun parsesForegroundAndScreenOnIntervals() {
         val events = listOf(
             UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
             UsageEventParser.RawUsageEvent(base + 5_000, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED),
             UsageEventParser.RawUsageEvent(base + 125_000, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED),
             UsageEventParser.RawUsageEvent(base + 130_000, "com.netflix.mediaclient", UsageEventParser.EVENT_ACTIVITY_RESUMED),
@@ -62,6 +63,7 @@ class UsageEventParserTest {
         val w1 = UsageEventParser.parseIncremental(
             events = listOf(
                 UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
                 UsageEventParser.RawUsageEvent(
                     base + 10_000L,
                     "com.google.android.youtube",
@@ -238,6 +240,7 @@ class UsageEventParserTest {
     @Test
     fun deviceShutdownClosesActiveAppsAndScreen() {
         val events = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
             UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
             UsageEventParser.RawUsageEvent(base + 5_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
             UsageEventParser.RawUsageEvent(base + 65_000L, "android", UsageEventParser.EVENT_DEVICE_SHUTDOWN)
@@ -273,6 +276,7 @@ class UsageEventParserTest {
         val w2 = UsageEventParser.parseIncremental(
             events = listOf(
                 UsageEventParser.RawUsageEvent(bootMs, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(bootMs, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
                 UsageEventParser.RawUsageEvent(bootMs, "android", UsageEventParser.EVENT_DEVICE_STARTUP),
                 UsageEventParser.RawUsageEvent(bootMs + 10_000L, "com.spotify.music", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
                 UsageEventParser.RawUsageEvent(bootMs + 40_000L, "com.spotify.music", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main")
@@ -422,6 +426,7 @@ class UsageEventParserTest {
     fun keyguardShownClosesScreenOnAndNonInteractiveSyncClearsStuckCarryOver() {
         // 1. KEYGUARD_SHOWN must close screen_on immediately so locked time is not counted.
         val lockEvents = listOf(
+            UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
             UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
             UsageEventParser.RawUsageEvent(base + 2_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
             UsageEventParser.RawUsageEvent(base + 60_000L, "android", UsageEventParser.EVENT_KEYGUARD_SHOWN)
@@ -432,7 +437,7 @@ class UsageEventParserTest {
 
         // 2. If SCREEN_NON_INTERACTIVE was missed, a sync while screen is off/locked clears carry-over without inflating screen_on.
         val openWindow = UsageEventParser.parseIncremental(
-            events = listOf(UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE)),
+            events = listOf(UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN)),
             windowEndMs = base + 60_000L,
             previousStateJson = null,
             isScreenInteractive = true
@@ -482,6 +487,7 @@ class UsageEventParserTest {
         // 2. Interactive event followed by a later background event closes at the interactive event.
         val mixedSync = UsageEventParser.parseIncremental(
             events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
                 UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
                 UsageEventParser.RawUsageEvent(base + 5_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
                 UsageEventParser.RawUsageEvent(base + 30_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Chat"),
@@ -498,5 +504,34 @@ class UsageEventParserTest {
         val screen = mixedSync.sessions.first { it.category == "screen_on" }
         assertEquals(base, screen.startMs)
         assertEquals(base + 30_000L, screen.endMs)
+    }
+
+    @Test
+    fun ignoresPluggedInAndLockedScreenInteractiveWakes() {
+        // Overnight charging / lock-screen wake on a freshly added phone without unlock or app resume.
+        val overnightPluggedIn = UsageEventParser.parseIncremental(
+            events = listOf(
+                UsageEventParser.RawUsageEvent(base, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 3 * hourMs, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE),
+                UsageEventParser.RawUsageEvent(base + 6 * hourMs, "android", UsageEventParser.EVENT_KEYGUARD_HIDDEN),
+                UsageEventParser.RawUsageEvent(base + 6 * hourMs + 2_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),
+                UsageEventParser.RawUsageEvent(base + 6 * hourMs + 602_000L, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_PAUSED, "Main"),
+                UsageEventParser.RawUsageEvent(base + 6 * hourMs + 605_000L, "android", UsageEventParser.EVENT_KEYGUARD_SHOWN),
+                // Plugged back in after locking -> SCREEN_INTERACTIVE while locked must not start screen_on.
+                UsageEventParser.RawUsageEvent(base + 6 * hourMs + 610_000L, "android", UsageEventParser.EVENT_SCREEN_INTERACTIVE)
+            ),
+            windowEndMs = base + 8 * hourMs,
+            previousStateJson = null,
+            isScreenInteractive = true
+        )
+
+        val screenSessions = overnightPluggedIn.sessions.filter { it.category == "screen_on" }
+        assertEquals(1, screenSessions.size)
+        assertEquals(base + 6 * hourMs, screenSessions[0].startMs)
+        assertEquals(base + 6 * hourMs + 605_000L, screenSessions[0].endMs)
+
+        val fgSessions = overnightPluggedIn.sessions.filter { it.category == "foreground" }
+        assertEquals(1, fgSessions.size)
+        assertEquals(600_000L, fgSessions[0].endMs - fgSessions[0].startMs)
     }
 }
