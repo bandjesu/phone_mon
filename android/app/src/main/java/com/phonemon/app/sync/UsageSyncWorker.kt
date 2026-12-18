@@ -66,6 +66,10 @@ object SyncScheduler {
             req
         )
     }
+
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+    }
 }
 
 class UsageSyncWorker(
@@ -521,7 +525,7 @@ object SyncRunner {
                 val pendingMedia = if (pageLimitMs != null) rawMedia.filter { it.endMs <= pageLimitMs } else rawMedia
                 val pendingHotspots = if (pageLimitMs != null) rawHotspots.filter { it.endMs <= pageLimitMs } else rawHotspots
                 val pendingHeartbeats = if (pageLimitMs != null) rawHeartbeats.filter { it.timestampMs <= pageLimitMs } else rawHeartbeats
-                val pendingAlerts = if (page == 0) config.getPendingIntegrityAlerts() else emptyList()
+                val pendingAlerts = config.getPendingIntegrityAlerts()
 
                 if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
                     pendingMedia.isEmpty() && pendingHotspots.isEmpty() && pendingHeartbeats.isEmpty()
@@ -579,6 +583,11 @@ object SyncRunner {
                         val quarantineAlert =
                             "Server rejected telemetry batch (HTTP $httpCode). PhoneMon quarantined rejected rows to resume sync."
                         config.addPendingIntegrityAlert(quarantineAlert)
+                        if (pageLimitMs != null) {
+                            // Do not send a now-stamped fallback heartbeat while older catch-up pages remain,
+                            // or the server high-water mark would jump to now and reject remaining pages.
+                            continue
+                        }
                         val alertsToSend = config.getPendingIntegrityAlerts()
                         val freshNowMs = System.currentTimeMillis()
                         val freshHb = buildHeartbeatRecord(context, config, source = "sync", nowMs = freshNowMs)
@@ -621,9 +630,6 @@ object SyncRunner {
                                 config.clearPendingIntegrityAlerts(alertsToSend)
                             }
                             totalHeartbeats += 1
-                            if (pageLimitMs != null) {
-                                continue
-                            }
                             break
                         }
                         config.lastSyncStatus = SyncProtocol.truncateStatus(fallbackEval.message)

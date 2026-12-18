@@ -133,4 +133,25 @@ class PersistentConfigStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun deleteRemovesMirrorAndTempFiles() {
+        val dir = Files.createTempDirectory("phonemon-cfg-del").toFile()
+        try {
+            val file = File(dir, "phonemon_persistent_config.json")
+            val tmp = File(dir, "phonemon_persistent_config.json.tmp")
+            val store = PersistentConfigStore(file)
+            store.save(PersistentConfigStore.Snapshot(deviceId = "dev-reset"))
+            tmp.writeText("partial")
+            assertTrue(file.exists())
+            assertTrue(tmp.exists())
+
+            store.delete()
+            assertFalse(file.exists())
+            assertFalse(tmp.exists())
+            assertNull(store.load())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -72,6 +72,18 @@ class PersistentConfigStore(private val file: File) {
         }
     }
 
+    fun delete() {
+        synchronized(fileLock) {
+            if (file.exists()) {
+                file.delete()
+            }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            if (tmp.exists()) {
+                tmp.delete()
+            }
+        }
+    }
+
     companion object {
         private val fileLock = Any()
 

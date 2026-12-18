@@ -820,6 +820,34 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
+    fun clearAllTelemetry(reseal: Boolean = true) {
+        val db = writableDatabase
+        var sealCommit: SealCommit? = null
+        db.beginTransaction()
+        try {
+            db.delete("app_sessions", null, null)
+            db.delete("pip_sessions", null, null)
+            db.delete("media_sessions", null, null)
+            db.delete("hotspot_sessions", null, null)
+            db.delete("heartbeats", null, null)
+            if (reseal) {
+                sealCommit = sealDatabaseLocked(db)
+            } else {
+                db.delete("db_integrity", null, null)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (reseal) {
+            verifiedBeforeWrite = true
+            sealCommit?.let { recordSealAfterCommit(it) }
+        } else {
+            verifiedBeforeWrite = false
+        }
+    }
+
+    @Synchronized
     fun reseal(): Boolean {
         return resealInTransactionLocked(writableDatabase) != null
     }

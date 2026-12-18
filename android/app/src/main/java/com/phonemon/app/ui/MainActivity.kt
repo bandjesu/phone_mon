@@ -24,12 +24,14 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.R
 import com.phonemon.app.core.LocalActivityAggregator
 import com.phonemon.app.security.ClientCertStore
+import com.phonemon.app.security.DeviceKeyStore
 import com.phonemon.app.security.PairingQrParser
 import com.phonemon.app.security.UnlockQrVerifier
 import com.phonemon.app.service.PermissionHelper
@@ -91,6 +93,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPairDevice: MaterialButton
     private lateinit var btnTestConnection: MaterialButton
     private lateinit var btnSyncNow: MaterialButton
+    private lateinit var btnClearLocalData: MaterialButton
+    private lateinit var btnResetAllState: MaterialButton
 
     private var unlockedUntilElapsedMs: Long = 0L
     private var networkBusy: Boolean = false
@@ -264,6 +268,8 @@ class MainActivity : AppCompatActivity() {
         btnPairDevice = findViewById(R.id.btnPairDevice)
         btnTestConnection = findViewById(R.id.btnTestConnection)
         btnSyncNow = findViewById(R.id.btnSyncNow)
+        btnClearLocalData = findViewById(R.id.btnClearLocalData)
+        btnResetAllState = findViewById(R.id.btnResetAllState)
 
         btnUnlockQr.setOnClickListener {
             val options = ScanOptions().apply {
@@ -406,6 +412,40 @@ class MainActivity : AppCompatActivity() {
                     refreshStatus()
                 }
             }
+        }
+
+        btnClearLocalData.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
+                return@setOnClickListener
+            }
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Clear Local Data?")
+                .setMessage(
+                    "PhoneMon will delete all locally stored activity, PiP, media, hotspot, and heartbeat records on this device. Pairing, certificates, and server settings stay intact."
+                )
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear Data") { _, _ ->
+                    clearLocalDataConfirmed()
+                }
+                .show()
+        }
+
+        btnResetAllState.setOnClickListener {
+            if (isSettingsLocked()) {
+                txtResult.text = SETTINGS_LOCKED_MESSAGE
+                return@setOnClickListener
+            }
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Reset All State?")
+                .setMessage(
+                    "PhoneMon will delete all local data, saved certificates, pairing keys, and settings. You must re-import certificates and pair this device again."
+                )
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Reset Everything") { _, _ ->
+                    resetAllStateConfirmed()
+                }
+                .show()
         }
 
         val initialTab = if (config.isPaired) R.id.nav_activity else R.id.nav_settings
@@ -572,6 +612,81 @@ class MainActivity : AppCompatActivity() {
         btnPairDevice.isEnabled = editable && !networkBusy
         btnTestConnection.isEnabled = !networkBusy
         btnSyncNow.isEnabled = !networkBusy
+        btnClearLocalData.isEnabled = editable && !networkBusy
+        btnResetAllState.isEnabled = editable && !networkBusy
+    }
+
+    private fun clearLocalDataConfirmed() {
+        if (isSettingsLocked()) {
+            txtResult.text = SETTINGS_LOCKED_MESSAGE
+            return
+        }
+        setNetworkButtonsEnabled(false)
+        txtResult.text = "Clearing local data..."
+        val appContext = applicationContext
+        ioExecutor.execute {
+            val message = try {
+                val db = (appContext as PhoneMonApp).database
+                db.clearAllTelemetry(reseal = true)
+                config.clearLocalTrackingState(System.currentTimeMillis())
+                "PhoneMon cleared all local activity data."
+            } catch (e: Exception) {
+                SyncProtocol.truncateStatus("Cannot clear local data: ${e.message ?: e.javaClass.simpleName}")
+            }
+            runIfActive {
+                txtResult.text = message
+                setNetworkButtonsEnabled(true)
+                refreshStatus()
+                loadActivityForSelectedDay()
+            }
+        }
+    }
+
+    private fun resetAllStateConfirmed() {
+        if (isSettingsLocked()) {
+            txtResult.text = SETTINGS_LOCKED_MESSAGE
+            return
+        }
+        setNetworkButtonsEnabled(false)
+        txtResult.text = "Resetting all state..."
+        val appContext = applicationContext
+        ioExecutor.execute {
+            val message = try {
+                SyncScheduler.cancel(appContext)
+                val activeAlias = config.activeKeyAlias
+                val db = (appContext as PhoneMonApp).database
+                db.clearAllTelemetry(reseal = false)
+                val keyStore = DeviceKeyStore()
+                for (alias in setOf(activeAlias, AppConfig.DEFAULT_KEY_ALIAS, DeviceKeyStore.DB_INTEGRITY_KEY_ALIAS)) {
+                    try {
+                        keyStore.deleteKey(alias)
+                    } catch (_: Exception) {
+                        // Continue clearing remaining state when an alias does not exist in Keystore.
+                    }
+                }
+                certStore.clearClientCertificate()
+                certStore.clearCustomCa()
+                config.resetAllState()
+                "PhoneMon reset all local data, certificates, pairing keys, and settings."
+            } catch (e: Exception) {
+                SyncProtocol.truncateStatus("Cannot reset state: ${e.message ?: e.javaClass.simpleName}")
+            }
+            runIfActive {
+                unlockedUntilElapsedMs = 0L
+                editIngestUrl.setText(config.ingestBaseUrl)
+                editDeviceId.setText(config.deviceId)
+                editDeviceLabel.setText(config.deviceLabel)
+                editReportInterval.setText(config.reportIntervalMinutes.toString())
+                editP12Password.setText("")
+                editPairingToken.setText("")
+                checkWifiOnly.isChecked = config.wifiOnly
+                txtResult.text = message
+                setNetworkButtonsEnabled(true)
+                applyLockUiState()
+                refreshStatus()
+                loadActivityForSelectedDay()
+            }
+        }
     }
 
     private fun persistFormSettings(): Boolean {

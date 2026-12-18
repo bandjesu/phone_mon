@@ -307,6 +307,25 @@ class AppConfig(context: Context) {
         }
     }
 
+    fun clearLocalTrackingState(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(configLock) {
+            val editor = prefs.edit().remove(KEY_USAGE_CARRY_OVER_STATE)
+            if (prefs.getBoolean(KEY_IS_PAIRED, false)) {
+                editor.putLong(KEY_LAST_USAGE_QUERY_MS, nowMs)
+            } else {
+                editor.putLong(KEY_LAST_USAGE_QUERY_MS, 0L)
+            }
+            commitOrThrow(editor)
+        }
+    }
+
+    fun resetAllState() {
+        synchronized(configLock) {
+            commitOrThrow(prefs.edit().clear())
+            persistentStore.delete()
+        }
+    }
+
     fun loadClockBaseline(): com.phonemon.app.security.ClockJumpDetector.Baseline? {
         val wall = prefs.getLong(KEY_CLOCK_WALL_MS, 0L)
         val elapsed = prefs.getLong(KEY_CLOCK_ELAPSED_MS, -1L)
