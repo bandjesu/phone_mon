@@ -62,6 +62,10 @@ class LocalActivityAggregatorTest {
         assertEquals("15m", LocalActivityAggregator.formatDuration(15 * minMs))
         assertEquals("2h", LocalActivityAggregator.formatDuration(120 * minMs))
         assertEquals("1h 25m", LocalActivityAggregator.formatDuration(85 * minMs))
+        assertEquals("6h 19m", LocalActivityAggregator.formatDuration(379 * minMs))
+        assertEquals("1d", LocalActivityAggregator.formatDuration(1440 * minMs))
+        assertEquals("1d 5m", LocalActivityAggregator.formatDuration(1445 * minMs))
+        assertEquals("1d 1h 5m", LocalActivityAggregator.formatDuration(1505 * minMs))
     }
 
     @Test

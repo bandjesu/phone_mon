@@ -130,13 +130,15 @@ object LocalActivityAggregator {
         if (durationMs <= 0L) return "0m"
         val totalMin = (durationMs + 30_000L) / 60_000L
         if (totalMin == 0L) return "<1m"
-        val hours = totalMin / 60L
+        if (totalMin <= 59L) return "${totalMin}m"
+        val days = totalMin / 1440L
+        val hours = (totalMin % 1440L) / 60L
         val mins = totalMin % 60L
-        return when {
-            hours > 0L && mins > 0L -> "${hours}h ${mins}m"
-            hours > 0L -> "${hours}h"
-            else -> "${mins}m"
-        }
+        val parts = mutableListOf<String>()
+        if (days > 0L) parts.add("${days}d")
+        if (hours > 0L) parts.add("${hours}h")
+        if (mins > 0L) parts.add("${mins}m")
+        return parts.joinToString(" ")
     }
 
     private fun clip(startMs: Long, endMs: Long, winStart: Long, winEnd: Long): Interval? {

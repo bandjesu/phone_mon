@@ -226,14 +226,35 @@ function todayLocalISO(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function fmtMinutes(totalMin: number): string {
+  if (!Number.isFinite(totalMin) || totalMin <= 0) return '0m';
+  const minsTotal = Math.round(totalMin);
+  if (minsTotal <= 59) return `${minsTotal}m`;
+  const d = Math.floor(minsTotal / 1440);
+  const h = Math.floor((minsTotal % 1440) / 60);
+  const m = minsTotal % 60;
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}d`);
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  return parts.join(' ');
+}
+
 function fmtDuration(ms: number | undefined): string {
   if (!ms || ms <= 0) return '0m';
   const totalSec = Math.round(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
+  if (d > 0 || h > 0) {
+    const parts: string[] = [];
+    if (d > 0) parts.push(`${d}d`);
+    if (h > 0) parts.push(`${h}h`);
+    if (m > 0) parts.push(`${m}m`);
+    return parts.join(' ');
+  }
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
   return `${s}s`;
 }
 
@@ -432,7 +453,7 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
     );
     const freshness = classifyReportFreshness(newestMs, maxIntervalMin);
     const seenAgoMin = Math.round((Date.now() - newestMs) / 60000);
-    const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
+    const seenText = seenAgoMin <= 1 ? 'just now' : `${fmtMinutes(seenAgoMin)} ago`;
     const allOk = (fn: (h: Heartbeat) => boolean): boolean =>
       devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
     const permPill = (ok: boolean, label: string): string => {
@@ -458,7 +479,7 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
   const hb = dev.latest_heartbeat;
   const freshness = classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
   const seenAgoMin = Math.round((Date.now() - dev.last_seen_ms) / 60000);
-  const seenText = seenAgoMin <= 1 ? 'just now' : `${seenAgoMin} min ago`;
+  const seenText = seenAgoMin <= 1 ? 'just now' : `${fmtMinutes(seenAgoMin)} ago`;
   const permPill = (ok: boolean, label: string): string => {
     const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
     const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
