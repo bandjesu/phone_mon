@@ -155,9 +155,25 @@
         <summary>Device Pairing (QR Code) and Security Alerts</summary>
         <div class="profile-controls">
           <div class="field-group">
-            <label for="pairDeviceIdInput">Optional Device ID Filter</label>
+            <label for="pairIngestUrlInput">Public Ingest URL (encoded in QR)</label>
+            <input type="text" id="pairIngestUrlInput" placeholder="https://mon.example.com/ingest/v1">
+          </div>
+          <div class="field-group">
+            <label for="pairDeviceIdInput">Optional Device ID</label>
             <input type="text" id="pairDeviceIdInput" placeholder="Leave blank for any device">
           </div>
+          <div class="field-group">
+            <label for="pairDeviceLabelInput">Optional Device Name</label>
+            <input type="text" id="pairDeviceLabelInput" placeholder="e.g. Alex Pixel 8a">
+          </div>
+          <div class="field-group">
+            <label for="pairIntervalInput">Report Interval (min)</label>
+            <input type="number" id="pairIntervalInput" min="15" max="1440" value="15">
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;padding-bottom:8px;">
+            <input type="checkbox" id="pairWifiOnlyInput" checked>
+            Wi-Fi / unmetered only
+          </label>
           <button id="generateTokenBtn" type="button" class="btn-accent">Generate Pairing QR</button>
           <button id="generateUnlockBtn" type="button">Generate Unlock QR (3 min)</button>
         </div>

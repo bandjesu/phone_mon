@@ -36,7 +36,7 @@ func openTestStore(t *testing.T) *storage.SQLiteStore {
 func TestIngestAndDashboardEndToEnd(t *testing.T) {
 	store := openTestStore(t)
 
-	fixedNow := time.UnixMilli(1700001000000)
+	fixedNow := time.UnixMilli(1700000600000)
 	h := httpapi.NewHandler(httpapi.Config{
 		Store:             store,
 		IngestPrefix:      "/custom-ingest/v1",
@@ -163,7 +163,7 @@ func TestDeviceOwnerMismatchReturnsForbidden(t *testing.T) {
 		raw, err := json.Marshal(model.ReportBatch{
 			BatchID:  batchID,
 			DeviceID: "kid-pixel",
-			SentAtMs: 1700000300000,
+			SentAtMs: 1700001000000,
 		})
 		if err != nil {
 			t.Fatalf("marshal batch: %v", err)
@@ -360,7 +360,7 @@ func TestClientCertDNNormalization(t *testing.T) {
 		raw, err := json.Marshal(model.ReportBatch{
 			BatchID:  batchID,
 			DeviceID: "kid-dev-dn",
-			SentAtMs: 1700000300000,
+			SentAtMs: 1700001000000,
 		})
 		if err != nil {
 			t.Fatalf("marshal batch: %v", err)
@@ -581,8 +581,8 @@ func TestQueuedHeartbeatsAndLiveCheckinsOnTimeline(t *testing.T) {
 	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
 		t.Fatalf("decode timeline: %v", err)
 	}
-	if tl.TotalHeartbeats != 2 || tl.TotalServerCheckins != 2 {
-		t.Fatalf("expected 2 local heartbeats and 2 live checkins, got hbs=%d checkins=%d",
+	if tl.TotalHeartbeats != 2 || tl.TotalServerCheckins != 1 {
+		t.Fatalf("expected 2 local heartbeats and 1 live ping checkin, got hbs=%d checkins=%d",
 			tl.TotalHeartbeats, tl.TotalServerCheckins)
 	}
 	if tl.Buckets[0].Status != "alive" || tl.Buckets[5].Status != "missing" || tl.Buckets[10].Status != "degraded" {
@@ -801,7 +801,7 @@ func TestCrossDevicePingReturnsForbidden(t *testing.T) {
 	raw, err := json.Marshal(model.ReportBatch{
 		BatchID:  "b-owner",
 		DeviceID: "kid-pixel",
-		SentAtMs: 1700000300000,
+		SentAtMs: 1700001000000,
 	})
 	if err != nil {
 		t.Fatalf("marshal batch: %v", err)

@@ -91,13 +91,34 @@ class MainActivity : AppCompatActivity() {
             return@registerForActivityResult
         }
         editPairingToken.setText(parsed.token)
+        if (!parsed.ingestUrl.isNullOrBlank()) {
+            val urlCheck = ConfigValidator.validateIngestBaseUrl(parsed.ingestUrl)
+            if (urlCheck is ConfigValidator.ValidationResult.Valid) {
+                editIngestUrl.setText(urlCheck.normalized)
+            }
+        }
         if (!parsed.deviceId.isNullOrBlank()) {
             val devCheck = ConfigValidator.validateDeviceId(parsed.deviceId)
             if (devCheck is ConfigValidator.ValidationResult.Valid) {
-                config.deviceId = devCheck.normalized
                 editDeviceId.setText(devCheck.normalized)
             }
         }
+        if (!parsed.deviceLabel.isNullOrBlank()) {
+            editDeviceLabel.setText(parsed.deviceLabel.take(128))
+        }
+        if (parsed.reportIntervalMinutes != null) {
+            val intCheck = ConfigValidator.validateReportIntervalMinutes(parsed.reportIntervalMinutes.toString())
+            if (intCheck is ConfigValidator.ValidationResult.Valid) {
+                editReportInterval.setText(intCheck.normalized)
+            }
+        }
+        if (parsed.wifiOnly != null) {
+            checkWifiOnly.isChecked = parsed.wifiOnly
+        }
+        if (!persistFormSettings()) {
+            return@registerForActivityResult
+        }
+        SyncScheduler.ensureScheduled(this)
         startPairing(parsed.token)
     }
 

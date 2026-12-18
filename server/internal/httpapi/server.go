@@ -109,6 +109,22 @@ func handleIngestPing(
 			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
 			return
 		}
+		nowMs := now().UnixMilli()
+		var (
+			hasPhoneTime       bool
+			phoneTimeMs        int64
+			clockDriftDetected bool
+		)
+		if rawPhoneTime := strings.TrimSpace(r.URL.Query().Get("phone_time_ms")); rawPhoneTime != "" {
+			parsed, err := strconv.ParseInt(rawPhoneTime, 10, 64)
+			if err != nil || parsed <= 0 {
+				writeJSONError(w, http.StatusBadRequest, "phone_time_ms must be a positive integer")
+				return
+			}
+			hasPhoneTime = true
+			phoneTimeMs = parsed
+		}
+
 		pairedVerified := false
 		if sigHeader := strings.TrimSpace(r.Header.Get(headerSignature)); sigHeader != "" && store != nil {
 			hdrDeviceID := strings.TrimSpace(r.Header.Get(headerDeviceID))
@@ -119,7 +135,7 @@ func handleIngestPing(
 				writeJSONError(w, http.StatusUnauthorized, "signed ping omits a valid device_id")
 				return
 			}
-			_, errStatus, errMsg := verifySignedRequest(r, store, hdrDeviceID, nil, now().UnixMilli())
+			_, errStatus, errMsg := verifySignedRequest(r, store, hdrDeviceID, nil, nowMs)
 			if errStatus != 0 {
 				writeJSONError(w, errStatus, errMsg)
 				return
@@ -129,8 +145,26 @@ func handleIngestPing(
 				deviceID = hdrDeviceID
 			}
 		}
+		if hasPhoneTime && !isWithinClockSkew(nowMs, phoneTimeMs, deviceauth.MaxClockSkewMs) {
+			clockDriftDetected = true
+			auditDev := deviceID
+			if auditDev == "" {
+				auditDev = cn
+			}
+			if auditDev == "" {
+				auditDev = "unknown"
+			}
+			driftSec := (phoneTimeMs - nowMs) / 1000
+			recordTamperBestEffort(
+				r,
+				store,
+				auditDev,
+				"ping_clock_drift",
+				"phone clock drifted "+strconv.FormatInt(driftSec, 10)+"s from server time on ping",
+				nowMs,
+			)
+		}
 		if store != nil {
-			nowMs := now().UnixMilli()
 			if err := store.RecordServerCheckin(r.Context(), deviceID, "ping", cn, nowMs); err != nil {
 				if errors.Is(err, storage.ErrDeviceOwnerMismatch) {
 					recordTamperBestEffort(r, store, deviceID, "ping_cert_mismatch", "client cert CN does not own device_id", nowMs)
@@ -142,9 +176,11 @@ func handleIngestPing(
 			}
 		}
 		resp := map[string]any{
-			"status":          "ok",
-			"client_cert_cn":  cn,
-			"paired_verified": pairedVerified,
+			"status":               "ok",
+			"server_time_ms":       nowMs,
+			"client_cert_cn":       cn,
+			"paired_verified":      pairedVerified,
+			"clock_drift_detected": clockDriftDetected,
 		}
 		if pairedVerified && store != nil {
 			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
@@ -333,6 +369,17 @@ func handleIngestReport(
 		}
 
 		nowMs := now().UnixMilli()
+		if !isWithinClockSkew(nowMs, batch.SentAtMs, deviceauth.MaxClockSkewMs) {
+			recordTamperBestEffort(r, store, batch.DeviceID, "report_clock_drift", "report sent_at_ms differs from server time by more than 5 minutes", nowMs)
+			writeJSONError(w, http.StatusConflict, "report sent_at_ms exceeds 5-minute clock drift limit")
+			return
+		}
+		if batchHasFutureTimestamp(batch, nowMs+deviceauth.MaxClockSkewMs) {
+			recordTamperBestEffort(r, store, batch.DeviceID, "report_future_data", "report contains timestamps more than 5 minutes in the future", nowMs)
+			writeJSONError(w, http.StatusConflict, "report contains future data beyond the 5-minute limit")
+			return
+		}
+
 		needSig := requireDeviceSig
 		if !needSig {
 			_, keyErr := store.GetDeviceKey(r.Context(), batch.DeviceID)
@@ -366,6 +413,11 @@ func handleIngestReport(
 			if errors.Is(err, storage.ErrSequenceReplay) {
 				recordTamperBestEffort(r, store, batch.DeviceID, "report_seq_replay", "sequence number is not newer than last accepted sequence", nowMs)
 				writeJSONError(w, http.StatusConflict, "request sequence number repeats or decreases")
+				return
+			}
+			if errors.Is(err, storage.ErrBackdatedReport) {
+				recordTamperBestEffort(r, store, batch.DeviceID, "report_backdated_data", "report contains data older than the most recently reported point", nowMs)
+				writeJSONError(w, http.StatusConflict, "report contains past data before the most recently reported point")
 				return
 			}
 			if errors.Is(err, storage.ErrNotFound) {
@@ -459,6 +511,38 @@ func recordTamperBestEffort(r *http.Request, store storage.Store, deviceID, even
 	}
 	// Audit logging failure must not alter the primary authentication rejection response.
 	_ = store.RecordTamperEvent(r.Context(), deviceID, eventType, details, nowMs)
+}
+
+func batchHasFutureTimestamp(batch model.ReportBatch, maxAllowedMs int64) bool {
+	for _, s := range batch.AppSessions {
+		if s.StartMs > maxAllowedMs || s.EndMs > maxAllowedMs {
+			return true
+		}
+	}
+	for _, s := range batch.PipSessions {
+		if s.StartMs > maxAllowedMs || s.EndMs > maxAllowedMs {
+			return true
+		}
+	}
+	for _, s := range batch.MediaSessions {
+		if s.StartMs > maxAllowedMs || s.EndMs > maxAllowedMs {
+			return true
+		}
+	}
+	for _, s := range batch.HotspotSessions {
+		if s.StartMs > maxAllowedMs || s.EndMs > maxAllowedMs {
+			return true
+		}
+	}
+	if batch.Heartbeat != nil && batch.Heartbeat.TimestampMs > maxAllowedMs {
+		return true
+	}
+	for _, hb := range batch.Heartbeats {
+		if hb.TimestampMs > maxAllowedMs {
+			return true
+		}
+	}
+	return false
 }
 
 func isWithinClockSkew(nowMs, tsMs, maxSkewMs int64) bool {

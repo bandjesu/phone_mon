@@ -30,7 +30,9 @@ data class MediaSessionRecord(
     val startMs: Long,
     val endMs: Long,
     val screenState: String, // "locked" or "screen_on"
-    val audioOutput: String // "earphones_bt", "earphones_wired", "speaker", or "other"
+    val audioOutput: String, // "earphones_bt", "earphones_wired", "speaker", or "other"
+    val mediaTitle: String = "",
+    val mediaArtist: String = ""
 )
 
 data class HotspotSessionRecord(
@@ -117,16 +119,21 @@ data class ReportBatchPayload(
 
         val mediaArr = JSONArray()
         for (m in mediaSessions) {
-            mediaArr.put(
-                JSONObject()
-                    .put("id", m.id)
-                    .put("package_name", m.packageName)
-                    .put("app_label", m.appLabel)
-                    .put("start_ms", m.startMs)
-                    .put("end_ms", m.endMs)
-                    .put("screen_state", m.screenState)
-                    .put("audio_output", m.audioOutput)
-            )
+            val mObj = JSONObject()
+                .put("id", m.id)
+                .put("package_name", m.packageName)
+                .put("app_label", m.appLabel)
+                .put("start_ms", m.startMs)
+                .put("end_ms", m.endMs)
+                .put("screen_state", m.screenState)
+                .put("audio_output", m.audioOutput)
+            if (m.mediaTitle.isNotEmpty()) {
+                mObj.put("media_title", m.mediaTitle)
+            }
+            if (m.mediaArtist.isNotEmpty()) {
+                mObj.put("media_artist", m.mediaArtist)
+            }
+            mediaArr.put(mObj)
         }
         root.put("media_sessions", mediaArr)
 

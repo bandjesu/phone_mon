@@ -33,6 +33,9 @@ var ErrInvalidPairingToken = errors.New("pairing token is invalid, expired, or a
 // ErrSequenceReplay indicates that a signed request reused or rolled back its sequence number.
 var ErrSequenceReplay = errors.New("request sequence number is not greater than the last accepted sequence")
 
+// ErrBackdatedReport indicates that a report batch contains timestamps older than the device's last reported point.
+var ErrBackdatedReport = errors.New("report contains data older than the most recently reported point")
+
 // Store defines persistence operations required by the HTTP server.
 type Store interface {
 	SaveBatch(ctx context.Context, batch model.ReportBatch, clientCertCN string, receivedAtMs int64) (bool, error)
@@ -183,7 +186,8 @@ func initSchema(db *sql.DB) error {
 			device_label TEXT NOT NULL,
 			profile_id TEXT NOT NULL DEFAULT '',
 			client_cert_cn TEXT NOT NULL DEFAULT '',
-			last_seen_ms INTEGER NOT NULL
+			last_seen_ms INTEGER NOT NULL,
+			last_reported_point_ms INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE TABLE IF NOT EXISTS batches (
 			batch_id TEXT NOT NULL,
@@ -226,6 +230,8 @@ func initSchema(db *sql.DB) error {
 			end_ms INTEGER NOT NULL,
 			screen_state TEXT NOT NULL,
 			audio_output TEXT NOT NULL,
+			media_title TEXT NOT NULL DEFAULT '',
+			media_artist TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (device_id, id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_media_sessions_device_time
@@ -301,6 +307,12 @@ func initSchema(db *sql.DB) error {
 		}
 	}
 	if err := ensureDeviceProfileColumn(db); err != nil {
+		return err
+	}
+	if err := ensureDeviceLastReportedColumn(db); err != nil {
+		return err
+	}
+	if err := ensureMediaMetadataColumns(db); err != nil {
 		return err
 	}
 	if err := ensureHeartbeatColumns(db); err != nil {
@@ -391,6 +403,84 @@ func ensureDeviceProfileColumn(db *sql.DB) (retErr error) {
 	return nil
 }
 
+func ensureDeviceLastReportedColumn(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return fmt.Errorf("inspect devices columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan table_info: %w", err)
+		}
+		if name == "last_reported_point_ms" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate table_info: %w", err)
+	}
+	if !hasCol {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN last_reported_point_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add devices.last_reported_point_ms column: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureMediaMetadataColumns(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(media_sessions)`)
+	if err != nil {
+		return fmt.Errorf("inspect media_sessions columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close media_sessions table_info rows: %w", closeErr)
+		}
+	}()
+
+	var hasTitle, hasArtist bool
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan media_sessions table_info: %w", err)
+		}
+		if name == "media_title" {
+			hasTitle = true
+		}
+		if name == "media_artist" {
+			hasArtist = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate media_sessions table_info: %w", err)
+	}
+	if !hasTitle {
+		if _, err := db.Exec(`ALTER TABLE media_sessions ADD COLUMN media_title TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add media_sessions.media_title column: %w", err)
+		}
+	}
+	if !hasArtist {
+		if _, err := db.Exec(`ALTER TABLE media_sessions ADD COLUMN media_artist TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add media_sessions.media_artist column: %w", err)
+		}
+	}
+	return nil
+}
+
 // SaveBatch stores one report batch atomically without advancing a device sequence counter.
 // It returns true when the batch is new, or false when the batch already exists.
 func (s *SQLiteStore) SaveBatch(
@@ -459,50 +549,70 @@ func (s *SQLiteStore) saveBatchInternal(
 		}
 	}
 
-	if clientCertCN != "" {
-		var existingCN string
-		err := tx.QueryRowContext(
-			ctx,
-			`SELECT client_cert_cn FROM devices WHERE device_id = ?`,
-			batch.DeviceID,
-		).Scan(&existingCN)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return false, fmt.Errorf("query device owner: %w", err)
-		}
-		if err == nil && existingCN != "" && existingCN != clientCertCN {
-			return false, ErrDeviceOwnerMismatch
-		}
+	var (
+		existingCN          string
+		lastReportedPointMs int64
+		deviceExists        bool
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT client_cert_cn, last_reported_point_ms FROM devices WHERE device_id = ?`,
+		batch.DeviceID,
+	).Scan(&existingCN, &lastReportedPointMs)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("query device metadata: %w", err)
+	}
+	if err == nil {
+		deviceExists = true
+	}
+	if clientCertCN != "" && deviceExists && existingCN != "" && existingCN != clientCertCN {
+		return false, ErrDeviceOwnerMismatch
 	}
 
-	res, err := tx.ExecContext(
+	// Check for idempotent duplicate batch retry before enforcing the monotonic high-water mark.
+	var existingBatch int
+	dupErr := tx.QueryRowContext(
 		ctx,
-		`INSERT OR IGNORE INTO batches(batch_id, device_id, received_at_ms) VALUES (?, ?, ?)`,
-		batch.BatchID, batch.DeviceID, receivedAtMs,
-	)
-	if err != nil {
-		return false, fmt.Errorf("insert batch: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("read batch rows: %w", err)
-	}
-	if affected == 0 {
+		`SELECT 1 FROM batches WHERE device_id = ? AND batch_id = ?`,
+		batch.DeviceID, batch.BatchID,
+	).Scan(&existingBatch)
+	if dupErr == nil {
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit duplicate tx: %w", err)
+		}
 		return false, nil
 	}
+	if !errors.Is(dupErr, sql.ErrNoRows) {
+		return false, fmt.Errorf("query existing batch: %w", dupErr)
+	}
 
+	if lastReportedPointMs > 0 && batchHasDataBefore(batch, lastReportedPointMs) {
+		return false, ErrBackdatedReport
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO batches(batch_id, device_id, received_at_ms) VALUES (?, ?, ?)`,
+		batch.BatchID, batch.DeviceID, receivedAtMs,
+	); err != nil {
+		return false, fmt.Errorf("insert batch: %w", err)
+	}
+
+	batchMaxPointMs := maxBatchPointMs(batch)
 	label := batch.DeviceLabel
 	if label == "" {
 		label = batch.DeviceID
 	}
 	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms, last_reported_point_ms)
+		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 			device_label = excluded.device_label,
 			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
-			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms)`,
-		batch.DeviceID, label, clientCertCN, receivedAtMs,
+			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms),
+			last_reported_point_ms = MAX(devices.last_reported_point_ms, excluded.last_reported_point_ms)`,
+		batch.DeviceID, label, clientCertCN, receivedAtMs, batchMaxPointMs,
 	)
 	if err != nil {
 		return false, fmt.Errorf("upsert device: %w", err)
@@ -530,19 +640,75 @@ func (s *SQLiteStore) saveBatchInternal(
 		return false, err
 	}
 
-	if _, err := tx.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO server_checkins(device_id, received_at_ms, endpoint, client_cert_cn)
-		 VALUES (?, ?, 'report', ?)`,
-		batch.DeviceID, receivedAtMs, clientCertCN,
-	); err != nil {
-		return false, fmt.Errorf("insert server checkin: %w", err)
-	}
-
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit tx: %w", err)
 	}
 	return true, nil
+}
+
+func batchHasDataBefore(batch model.ReportBatch, cutoffMs int64) bool {
+	for _, s := range batch.AppSessions {
+		if s.EndMs < cutoffMs {
+			return true
+		}
+	}
+	for _, s := range batch.PipSessions {
+		if s.EndMs < cutoffMs {
+			return true
+		}
+	}
+	for _, s := range batch.MediaSessions {
+		if s.EndMs < cutoffMs {
+			return true
+		}
+	}
+	for _, s := range batch.HotspotSessions {
+		if s.EndMs < cutoffMs {
+			return true
+		}
+	}
+	if batch.Heartbeat != nil && batch.Heartbeat.TimestampMs < cutoffMs {
+		return true
+	}
+	for _, hb := range batch.Heartbeats {
+		if hb.TimestampMs < cutoffMs {
+			return true
+		}
+	}
+	return false
+}
+
+func maxBatchPointMs(batch model.ReportBatch) int64 {
+	var maxMs int64
+	for _, s := range batch.AppSessions {
+		if s.EndMs > maxMs {
+			maxMs = s.EndMs
+		}
+	}
+	for _, s := range batch.PipSessions {
+		if s.EndMs > maxMs {
+			maxMs = s.EndMs
+		}
+	}
+	for _, s := range batch.MediaSessions {
+		if s.EndMs > maxMs {
+			maxMs = s.EndMs
+		}
+	}
+	for _, s := range batch.HotspotSessions {
+		if s.EndMs > maxMs {
+			maxMs = s.EndMs
+		}
+	}
+	if batch.Heartbeat != nil && batch.Heartbeat.TimestampMs > maxMs {
+		maxMs = batch.Heartbeat.TimestampMs
+	}
+	for _, hb := range batch.Heartbeats {
+		if hb.TimestampMs > maxMs {
+			maxMs = hb.TimestampMs
+		}
+	}
+	return maxMs
 }
 
 func insertHeartbeats(ctx context.Context, tx *sql.Tx, deviceID string, heartbeats []model.Heartbeat) (retErr error) {
@@ -551,7 +717,7 @@ func insertHeartbeats(ctx context.Context, tx *sql.Tx, deviceID string, heartbea
 	}
 	stmt, err := tx.PrepareContext(
 		ctx,
-		`INSERT OR REPLACE INTO heartbeats(
+		`INSERT OR IGNORE INTO heartbeats(
 			device_id, timestamp_ms, usage_access_granted, notification_access_granted,
 			accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
 			device_model, report_interval_minutes, source
@@ -655,8 +821,10 @@ func insertMediaSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessi
 	}
 	stmt, err := tx.PrepareContext(
 		ctx,
-		`INSERT OR IGNORE INTO media_sessions(id, device_id, package_name, app_label, start_ms, end_ms, screen_state, audio_output)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO media_sessions(
+			id, device_id, package_name, app_label, start_ms, end_ms,
+			screen_state, audio_output, media_title, media_artist
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return fmt.Errorf("prepare media session insert: %w", err)
@@ -670,7 +838,8 @@ func insertMediaSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessi
 	for _, m := range sessions {
 		if _, err := stmt.ExecContext(
 			ctx,
-			m.ID, deviceID, m.PackageName, m.AppLabel, m.StartMs, m.EndMs, m.ScreenState, m.AudioOutput,
+			m.ID, deviceID, m.PackageName, m.AppLabel, m.StartMs, m.EndMs,
+			m.ScreenState, m.AudioOutput, m.MediaTitle, m.MediaArtist,
 		); err != nil {
 			return fmt.Errorf("insert media session: %w", err)
 		}
@@ -890,7 +1059,7 @@ func (s *SQLiteStore) queryMediaSessionsLocked(
 ) (media []model.MediaSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output
+		`SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist
 		 FROM media_sessions
 		 WHERE device_id = ? AND end_ms > ? AND start_ms < ?
 		 ORDER BY start_ms ASC`,
@@ -909,7 +1078,7 @@ func (s *SQLiteStore) queryMediaSessionsLocked(
 		var m model.MediaSession
 		if err := rows.Scan(
 			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
-			&m.ScreenState, &m.AudioOutput,
+			&m.ScreenState, &m.AudioOutput, &m.MediaTitle, &m.MediaArtist,
 		); err != nil {
 			return nil, fmt.Errorf("scan media session: %w", err)
 		}
@@ -1203,7 +1372,7 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 ) (media []model.MediaSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT m.id, m.package_name, m.app_label, m.start_ms, m.end_ms, m.screen_state, m.audio_output
+		`SELECT m.id, m.package_name, m.app_label, m.start_ms, m.end_ms, m.screen_state, m.audio_output, m.media_title, m.media_artist
 		 FROM media_sessions m
 		 INNER JOIN devices d ON d.device_id = m.device_id
 		 WHERE d.profile_id = ? AND m.end_ms > ? AND m.start_ms < ?
@@ -1223,7 +1392,7 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 		var m model.MediaSession
 		if err := rows.Scan(
 			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
-			&m.ScreenState, &m.AudioOutput,
+			&m.ScreenState, &m.AudioOutput, &m.MediaTitle, &m.MediaArtist,
 		); err != nil {
 			return nil, fmt.Errorf("scan profile media session: %w", err)
 		}
@@ -1287,6 +1456,13 @@ func (s *SQLiteStore) RecordServerCheckin(
 		targetID, receivedAtMs, endpoint, clientCertCN,
 	); err != nil {
 		return fmt.Errorf("record server checkin: %w", err)
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`UPDATE devices SET last_seen_ms = MAX(last_seen_ms, ?) WHERE device_id = ?`,
+		receivedAtMs, targetID,
+	); err != nil {
+		return fmt.Errorf("update device last_seen_ms: %w", err)
 	}
 	return nil
 }

@@ -156,6 +156,35 @@ class MediaSessionTrackerTest {
     }
 
     @Test
+    fun capturesMediaTitleAndArtistAndSplitsOnTrackChange() {
+        val tracker = MediaSessionTracker { "Spotify" }
+        tracker.onScreenStateChanged(isLocked = true, nowMs = t0)
+        tracker.onAudioOutputChanged("earphones_bt", nowMs = t0)
+
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                mapOf("com.spotify.music" to MediaSessionTracker.TrackInfo("Track One", "Artist A")),
+                t0
+            ).isEmpty()
+        )
+
+        val onTrackChange = tracker.onActiveMediaChanged(
+            mapOf("com.spotify.music" to MediaSessionTracker.TrackInfo("Track Two", "Artist B")),
+            t0 + 180_000L
+        )
+        assertEquals(1, onTrackChange.size)
+        assertEquals("Track One", onTrackChange[0].mediaTitle)
+        assertEquals("Artist A", onTrackChange[0].mediaArtist)
+        assertEquals("locked", onTrackChange[0].screenState)
+        assertEquals("earphones_bt", onTrackChange[0].audioOutput)
+
+        val stopped = tracker.stopAll(t0 + 360_000L)
+        assertEquals(1, stopped.size)
+        assertEquals("Track Two", stopped[0].mediaTitle)
+        assertEquals("Artist B", stopped[0].mediaArtist)
+    }
+
+    @Test
     fun discardsForwardWallClockJumpExceedingMaxSpan() {
         val tracker = MediaSessionTracker()
         tracker.onActivePlayingPackagesChanged(setOf("com.podcast.app"), t0)

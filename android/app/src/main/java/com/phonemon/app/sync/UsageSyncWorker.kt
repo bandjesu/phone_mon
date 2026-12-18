@@ -9,6 +9,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -21,6 +23,7 @@ import com.phonemon.app.core.HeartbeatRecord
 import com.phonemon.app.core.ReportBatchPayload
 import com.phonemon.app.core.UsageEventParser
 import com.phonemon.app.security.ClientCertStore
+import com.phonemon.app.security.ClockJumpDetector
 import com.phonemon.app.security.DeviceKeyStore
 import com.phonemon.app.security.MtlsSslContextBuilder
 import com.phonemon.app.security.RequestSigner
@@ -157,11 +160,36 @@ object SyncRunner {
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
+        // Keep connectivity pings and data reports separate: ping records live server check-in first.
+        ping(context)
         return syncOnce(context, recordHeartbeat = false)
+    }
+
+    private fun checkWallClockJump(context: Context, config: AppConfig, wallNowMs: Long) {
+        val elapsedNowMs = SystemClock.elapsedRealtime()
+        val bootCount = try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        } catch (_: Exception) {
+            -1
+        }
+        val res = ClockJumpDetector.evaluate(
+            previous = config.loadClockBaseline(),
+            wallNowMs = wallNowMs,
+            elapsedNowMs = elapsedNowMs,
+            bootCount = bootCount
+        )
+        when (res) {
+            is ClockJumpDetector.CheckResult.Ok -> config.saveClockBaseline(res.nextBaseline)
+            is ClockJumpDetector.CheckResult.JumpDetected -> {
+                config.addPendingIntegrityAlert(res.reason)
+                config.saveClockBaseline(res.nextBaseline)
+            }
+        }
     }
 
     private fun collectLocalSnapshot(context: Context, source: String, nowMs: Long) {
         synchronized(collectionLock) {
+            checkWallClockJump(context, AppConfig(context), nowMs)
             collectUsageEvents(context, nowMs)
             PipAccessibilityService.checkpointActive()
             MediaMonitorService.checkpointActive()
@@ -343,7 +371,12 @@ object SyncRunner {
             client = buildHttpClient(context)
             val deviceId = config.deviceId
             val validDevice = ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid
-            val pingUrl = if (validDevice) "$baseUrl/ping?device_id=$deviceId" else "$baseUrl/ping"
+            val phoneTimeMs = System.currentTimeMillis()
+            val pingUrl = if (validDevice) {
+                "$baseUrl/ping?device_id=$deviceId&phone_time_ms=$phoneTimeMs"
+            } else {
+                "$baseUrl/ping?phone_time_ms=$phoneTimeMs"
+            }
             val reqBuilder = Request.Builder().url(pingUrl).get()
             if (validDevice && config.isPaired) {
                 attachSignedHeaders(reqBuilder, "GET", pingUrl, deviceId, ByteArray(0), config)
@@ -397,6 +430,7 @@ object SyncRunner {
         val config = AppConfig(context)
         return try {
             val nowMs = System.currentTimeMillis()
+            checkWallClockJump(context, config, nowMs)
             if (recordHeartbeat) {
                 collectLocalSnapshot(context, source = "sync", nowMs = nowMs)
             }
@@ -425,11 +459,27 @@ object SyncRunner {
             var totalHeartbeats = 0
 
             for (page in 0 until MAX_PAGES_PER_RUN) {
-                val pendingApps = db.getPendingAppSessions(APP_BATCH_LIMIT)
-                val pendingPips = db.getPendingPipSessions(PIP_BATCH_LIMIT)
-                val pendingMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT)
-                val pendingHotspots = db.getPendingHotspotSessions(HOTSPOT_BATCH_LIMIT)
-                val pendingHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT)
+                val rawApps = db.getPendingAppSessions(APP_BATCH_LIMIT)
+                val rawPips = db.getPendingPipSessions(PIP_BATCH_LIMIT)
+                val rawMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT)
+                val rawHotspots = db.getPendingHotspotSessions(HOTSPOT_BATCH_LIMIT)
+                val rawHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT)
+
+                // Align multi-page catch-up slices chronologically so the server's high-water mark
+                // advances monotonically across pages without rejecting older rows on the next page.
+                val pageLimitMs = listOfNotNull(
+                    if (rawApps.size >= APP_BATCH_LIMIT) rawApps.last().endMs else null,
+                    if (rawPips.size >= PIP_BATCH_LIMIT) rawPips.last().endMs else null,
+                    if (rawMedia.size >= MEDIA_BATCH_LIMIT) rawMedia.last().endMs else null,
+                    if (rawHotspots.size >= HOTSPOT_BATCH_LIMIT) rawHotspots.last().endMs else null,
+                    if (rawHeartbeats.size >= HEARTBEAT_BATCH_LIMIT) rawHeartbeats.last().timestampMs else null
+                ).minOrNull()
+
+                val pendingApps = if (pageLimitMs != null) rawApps.filter { it.endMs <= pageLimitMs } else rawApps
+                val pendingPips = if (pageLimitMs != null) rawPips.filter { it.endMs <= pageLimitMs } else rawPips
+                val pendingMedia = if (pageLimitMs != null) rawMedia.filter { it.endMs <= pageLimitMs } else rawMedia
+                val pendingHotspots = if (pageLimitMs != null) rawHotspots.filter { it.endMs <= pageLimitMs } else rawHotspots
+                val pendingHeartbeats = if (pageLimitMs != null) rawHeartbeats.filter { it.timestampMs <= pageLimitMs } else rawHeartbeats
                 val pendingAlerts = if (page == 0) config.getPendingIntegrityAlerts() else emptyList()
 
                 if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
@@ -492,12 +542,7 @@ object SyncRunner {
                 totalHotspots += pendingHotspots.size
                 totalHeartbeats += pendingHeartbeats.size
 
-                if (pendingApps.size < APP_BATCH_LIMIT &&
-                    pendingPips.size < PIP_BATCH_LIMIT &&
-                    pendingMedia.size < MEDIA_BATCH_LIMIT &&
-                    pendingHotspots.size < HOTSPOT_BATCH_LIMIT &&
-                    pendingHeartbeats.size < HEARTBEAT_BATCH_LIMIT
-                ) {
+                if (pageLimitMs == null) {
                     break
                 }
             }

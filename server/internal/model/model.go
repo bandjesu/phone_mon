@@ -55,7 +55,7 @@ type PipSession struct {
 	Source        string `json:"source"` // "accessibility" or "media_overlap"
 }
 
-// MediaSession records one media playback interval with screen and audio state.
+// MediaSession records one media playback interval with screen, audio, and track metadata.
 type MediaSession struct {
 	ID          string `json:"id"`
 	PackageName string `json:"package_name"`
@@ -64,6 +64,8 @@ type MediaSession struct {
 	EndMs       int64  `json:"end_ms"`
 	ScreenState string `json:"screen_state"` // "locked" or "screen_on"
 	AudioOutput string `json:"audio_output"` // "earphones_bt", "earphones_wired", "speaker", or "other"
+	MediaTitle  string `json:"media_title,omitempty"`
+	MediaArtist string `json:"media_artist,omitempty"`
 }
 
 // HotspotSession records one Wi-Fi hotspot active interval.
@@ -289,6 +291,12 @@ func (b *ReportBatch) Validate() error {
 		case "earphones_bt", "earphones_wired", "speaker", "other":
 		default:
 			return fmt.Errorf("media_sessions[%d]: audio_output is not valid", i)
+		}
+		if len(s.MediaTitle) > 256 {
+			return fmt.Errorf("media_sessions[%d]: media_title must not exceed 256 characters", i)
+		}
+		if len(s.MediaArtist) > 256 {
+			return fmt.Errorf("media_sessions[%d]: media_artist must not exceed 256 characters", i)
 		}
 	}
 	for i, s := range b.HotspotSessions {

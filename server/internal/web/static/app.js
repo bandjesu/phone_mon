@@ -6,7 +6,11 @@ const errorBanner = document.getElementById('errorBanner');
 const profileIdInput = document.getElementById('profileIdInput');
 const profileNameInput = document.getElementById('profileNameInput');
 const saveProfileBtn = document.getElementById('saveProfileBtn');
+const pairIngestUrlInput = document.getElementById('pairIngestUrlInput');
 const pairDeviceIdInput = document.getElementById('pairDeviceIdInput');
+const pairDeviceLabelInput = document.getElementById('pairDeviceLabelInput');
+const pairIntervalInput = document.getElementById('pairIntervalInput');
+const pairWifiOnlyInput = document.getElementById('pairWifiOnlyInput');
 const generateTokenBtn = document.getElementById('generateTokenBtn');
 const generateUnlockBtn = document.getElementById('generateUnlockBtn');
 const pairingTokenBox = document.getElementById('pairingTokenBox');
@@ -375,6 +379,18 @@ function renderPairingAndTamper() {
 
 async function generatePairingToken() {
   const deviceId = pairDeviceIdInput.value.trim();
+  const ingestUrl = pairIngestUrlInput ? pairIngestUrlInput.value.trim().replace(/\/+$/, '') : '';
+  const deviceLabel = pairDeviceLabelInput ? pairDeviceLabelInput.value.trim() : '';
+  const rawInterval = pairIntervalInput ? parseInt(pairIntervalInput.value, 10) : 15;
+  const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440 ? rawInterval : 15;
+  const wifiOnly = pairWifiOnlyInput ? Boolean(pairWifiOnlyInput.checked) : true;
+  if (ingestUrl) {
+    try {
+      localStorage.setItem('phonemon_pair_ingest_url', ingestUrl);
+    } catch (_) {
+      // Ignore storage errors in restricted browsers.
+    }
+  }
   try {
     const res = await fetch('/api/v1/pairing/start', {
       method: 'POST',
@@ -390,14 +406,29 @@ async function generatePairingToken() {
     syncErrorBanner();
     const exp = new Date(data.expires_at_ms).toLocaleTimeString();
     let qrUri = `phonemon://pair?token=${encodeURIComponent(data.pairing_token)}`;
+    if (ingestUrl) {
+      qrUri += `&url=${encodeURIComponent(ingestUrl)}`;
+    }
     if (data.device_id) {
       qrUri += `&device_id=${encodeURIComponent(data.device_id)}`;
     }
-    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(qrUri, 196) : '';
+    if (deviceLabel) {
+      qrUri += `&label=${encodeURIComponent(deviceLabel)}`;
+    }
+    qrUri += `&interval=${interval}&wifi=${wifiOnly ? '1' : '0'}`;
+    const qrSvg = window.PhoneMonQR ? window.PhoneMonQR.renderSvg(qrUri, 212) : '';
+    const encodedSummary = [
+      ingestUrl ? `URL: ${escapeHtml(ingestUrl)}` : null,
+      data.device_id ? `ID: ${escapeHtml(data.device_id)}` : null,
+      deviceLabel ? `Name: ${escapeHtml(deviceLabel)}` : null,
+      `Interval: ${interval}m`,
+      wifiOnly ? 'Wi-Fi only' : 'Any network'
+    ].filter(Boolean).join(' • ');
     pairingTokenBox.innerHTML =
       `<div class="qr-frame">${qrSvg}</div>` +
       `<div class="token-meta">` +
       `<p><strong>Scan in PhoneMon</strong> (expires ${escapeHtml(exp)}).</p>` +
+      `<p class="mono" style="font-size:12px;">${encodedSummary}</p>` +
       `<p>Manual token fallback:</p>` +
       `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
       `</div>`;
@@ -730,12 +761,16 @@ function renderSummary(data) {
       kind: 'PiP',
       desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || 'Home'} (${s.source})`
     })),
-    ...(data.locked_media_sessions || []).map((s) => ({
-      start: s.start_ms,
-      end: s.end_ms,
-      kind: 'Locked',
-      desc: `${s.app_label || s.package_name} (${s.audio_output})`
-    }))
+    ...(data.locked_media_sessions || []).map((s) => {
+      const trackParts = [s.media_title, s.media_artist].filter(Boolean);
+      const trackLabel = trackParts.length > 0 ? `: ${trackParts.join(' — ')}` : '';
+      return {
+        start: s.start_ms,
+        end: s.end_ms,
+        kind: 'Locked',
+        desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`
+      };
+    })
   ].sort((a, b) => b.start - a.start).slice(0, 30);
 
   renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
@@ -787,6 +822,14 @@ function renderTable(targetId, rows, headers, mapRow) {
 }
 
 dateInput.value = todayLocalISO();
+if (pairIngestUrlInput) {
+  try {
+    const savedUrl = localStorage.getItem('phonemon_pair_ingest_url');
+    if (savedUrl) pairIngestUrlInput.value = savedUrl;
+  } catch (_) {
+    // Ignore storage errors.
+  }
+}
 deviceSelect.addEventListener('change', loadTimeline);
 dateInput.addEventListener('change', loadTimeline);
 bucketSelect.addEventListener('change', loadTimeline);

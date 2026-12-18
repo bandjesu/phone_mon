@@ -58,6 +58,7 @@ func TestMtlsReverseProxyIntegration(t *testing.T) {
 		IngestPrefix:      "/ingest/v1",
 		ClientCertHeader:  "X-Client-Cert-CN",
 		RequireCertHeader: true,
+		Now:               func() time.Time { return time.UnixMilli(1700000300000) },
 	}))
 	defer backend.Close()
 

@@ -1,16 +1,24 @@
 package com.phonemon.app.core
 
 /**
- * Stateful tracker that records active media playback split by screen lock state and audio output.
+ * Stateful tracker that records active media playback split by screen lock state,
+ * audio output, and track metadata (title and artist).
  */
 class MediaSessionTracker(
     private val labelResolver: (String) -> String = { it }
 ) {
+    data class TrackInfo(
+        val title: String = "",
+        val artist: String = ""
+    )
+
     private data class ActivePlay(
         val packageName: String,
         val startMs: Long,
         val screenState: String,
-        val audioOutput: String
+        val audioOutput: String,
+        val mediaTitle: String = "",
+        val mediaArtist: String = ""
     )
 
     private var screenLocked: Boolean = false
@@ -18,21 +26,48 @@ class MediaSessionTracker(
     private val active = mutableMapOf<String, ActivePlay>()
 
     fun onActivePlayingPackagesChanged(playingPackages: Set<String>, nowMs: Long): List<MediaSessionRecord> {
+        val mapped = playingPackages.associateWith { pkg ->
+            val existing = active[pkg]
+            TrackInfo(
+                title = existing?.mediaTitle ?: "",
+                artist = existing?.mediaArtist ?: ""
+            )
+        }
+        return onActiveMediaChanged(mapped, nowMs)
+    }
+
+    fun onActiveMediaChanged(playing: Map<String, TrackInfo>, nowMs: Long): List<MediaSessionRecord> {
         val completed = mutableListOf<MediaSessionRecord>()
-        val stopped = active.keys - playingPackages
+        val stopped = active.keys - playing.keys
         for (pkg in stopped) {
             val session = active.remove(pkg) ?: continue
             completed.addAll(buildRecords(session, nowMs))
         }
         val state = currentScreenState()
-        for (pkg in playingPackages) {
+        for ((pkg, rawTrack) in playing) {
             if (pkg.isBlank()) continue
-            if (!active.containsKey(pkg)) {
+            val title = sanitizeMetadata(rawTrack.title)
+            val artist = sanitizeMetadata(rawTrack.artist)
+            val existing = active[pkg]
+            if (existing == null) {
                 active[pkg] = ActivePlay(
                     packageName = pkg,
                     startMs = nowMs,
                     screenState = state,
-                    audioOutput = audioOutput
+                    audioOutput = audioOutput,
+                    mediaTitle = title,
+                    mediaArtist = artist
+                )
+            } else if (existing.mediaTitle != title || existing.mediaArtist != artist) {
+                // Split the session when the track or episode changes so each title/artist is tracked cleanly.
+                completed.addAll(buildRecords(existing, nowMs))
+                active[pkg] = ActivePlay(
+                    packageName = pkg,
+                    startMs = nowMs,
+                    screenState = state,
+                    audioOutput = audioOutput,
+                    mediaTitle = title,
+                    mediaArtist = artist
                 )
             }
         }
@@ -82,8 +117,7 @@ class MediaSessionTracker(
         for (pkg in active.keys.toList()) {
             val prev = active[pkg] ?: continue
             completed.addAll(buildRecords(prev, nowMs))
-            active[pkg] = ActivePlay(
-                packageName = pkg,
+            active[pkg] = prev.copy(
                 startMs = nowMs,
                 screenState = newState,
                 audioOutput = audioOutput
@@ -105,14 +139,16 @@ class MediaSessionTracker(
                 out.add(
                     MediaSessionRecord(
                         id = UsageEventParser.deterministicId(
-                            "media|${session.packageName}|${session.screenState}|${session.audioOutput}|$chunkStart|$chunkEnd"
+                            "media|${session.packageName}|${session.screenState}|${session.audioOutput}|${session.mediaTitle}|${session.mediaArtist}|$chunkStart|$chunkEnd"
                         ),
                         packageName = session.packageName,
                         appLabel = label,
                         startMs = chunkStart,
                         endMs = chunkEnd,
                         screenState = session.screenState,
-                        audioOutput = session.audioOutput
+                        audioOutput = session.audioOutput,
+                        mediaTitle = session.mediaTitle,
+                        mediaArtist = session.mediaArtist
                     )
                 )
             }
@@ -127,6 +163,11 @@ class MediaSessionTracker(
         const val MAX_SPAN_MS = UsageEventParser.MAX_SPAN_MS
         private const val MIN_DURATION_MS = 1_000L
         private const val MAX_SESSION_MS = 23 * 60 * 60 * 1000L
+        private const val MAX_METADATA_CHARS = 128
+
+        fun sanitizeMetadata(raw: String?): String {
+            return raw?.trim()?.replace(Regex("\\s+"), " ")?.take(MAX_METADATA_CHARS) ?: ""
+        }
 
         fun normalizeAudioOutput(raw: String): String {
             return when (raw) {

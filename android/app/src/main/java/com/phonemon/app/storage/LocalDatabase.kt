@@ -65,6 +65,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 end_ms INTEGER NOT NULL,
                 screen_state TEXT NOT NULL,
                 audio_output TEXT NOT NULL,
+                media_title TEXT NOT NULL DEFAULT '',
+                media_artist TEXT NOT NULL DEFAULT '',
                 synced INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
@@ -89,6 +91,10 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         if (oldVersion < 5) {
             createIntegrityTable(db)
+        }
+        if (oldVersion < 6) {
+            db.execSQL("ALTER TABLE media_sessions ADD COLUMN media_title TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE media_sessions ADD COLUMN media_artist TEXT NOT NULL DEFAULT ''")
         }
     }
 
@@ -246,6 +252,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     put("end_ms", s.endMs)
                     put("screen_state", s.screenState)
                     put("audio_output", s.audioOutput)
+                    put("media_title", s.mediaTitle)
+                    put("media_artist", s.mediaArtist)
                     put("synced", 0)
                 }
                 db.insertWithOnConflict("media_sessions", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -310,7 +318,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     fun getPendingMediaSessions(limit: Int = 1000): List<MediaSessionRecord> {
         val out = mutableListOf<MediaSessionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output FROM media_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced = 0 ORDER BY start_ms ASC LIMIT ?",
             arrayOf(limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -322,7 +330,9 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                         startMs = c.getLong(3),
                         endMs = c.getLong(4),
                         screenState = c.getString(5),
-                        audioOutput = c.getString(6)
+                        audioOutput = c.getString(6),
+                        mediaTitle = c.getString(7),
+                        mediaArtist = c.getString(8)
                     )
                 )
             }
@@ -729,7 +739,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun queryUnsyncedMediaLocked(db: SQLiteDatabase): List<MediaSessionRecord> {
         val out = mutableListOf<MediaSessionRecord>()
         db.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output FROM media_sessions WHERE synced = 0 ORDER BY id ASC",
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced = 0 ORDER BY id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -741,7 +751,9 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                         startMs = c.getLong(3),
                         endMs = c.getLong(4),
                         screenState = c.getString(5),
-                        audioOutput = c.getString(6)
+                        audioOutput = c.getString(6),
+                        mediaTitle = c.getString(7),
+                        mediaArtist = c.getString(8)
                     )
                 )
             }
@@ -804,7 +816,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "phonemon_local.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
         private const val UPDATE_CHUNK_SIZE = 500
         private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
     }

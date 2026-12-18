@@ -17,6 +17,21 @@ class PairingQrParserTest {
         assertNotNull(tokenOnly)
         assertEquals("only-token-999", tokenOnly!!.token)
         assertNull(tokenOnly.deviceId)
+        assertNull(tokenOnly.ingestUrl)
+    }
+
+    @Test
+    fun parsesFullPairingSettingsFromQrUri() {
+        val uri = "phonemon://pair?token=tok_full_1&url=https%3A%2F%2Fmon.example.com%2Fingest%2Fv1" +
+            "&device_id=alex-pixel&label=Alex+Pixel+8a&interval=30&wifi=0"
+        val parsed = PairingQrParser.parse(uri)
+        assertNotNull(parsed)
+        assertEquals("tok_full_1", parsed!!.token)
+        assertEquals("https://mon.example.com/ingest/v1", parsed.ingestUrl)
+        assertEquals("alex-pixel", parsed.deviceId)
+        assertEquals("Alex Pixel 8a", parsed.deviceLabel)
+        assertEquals(30, parsed.reportIntervalMinutes)
+        assertEquals(false, parsed.wifiOnly)
     }
 
     @Test

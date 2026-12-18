@@ -254,19 +254,19 @@ func TestListDevicesWithAndWithoutHeartbeats(t *testing.T) {
 		t.Fatalf("SaveBatch dev-a b1: %v", err)
 	}
 
-	bA2 := sampleBatch("dev-a", "b2", base+10000)
-	bA2.Heartbeat.TimestampMs = base + 50000
+	bA2 := sampleBatch("dev-a", "b2", base+600000)
+	bA2.Heartbeat.TimestampMs = base + 650000
 	bA2.Heartbeat.AppVersion = "1.2.0"
 	bA2.Heartbeat.AccessibilityEnabled = true
-	if _, err := store.SaveBatch(ctx, bA2, "cn-a", base+50000); err != nil {
+	if _, err := store.SaveBatch(ctx, bA2, "cn-a", base+650000); err != nil {
 		t.Fatalf("SaveBatch dev-a b2: %v", err)
 	}
 
 	// Device B without any heartbeat, with a newer last_seen_ms.
-	bB := sampleBatch("dev-b", "b1", base+100000)
+	bB := sampleBatch("dev-b", "b1", base+700000)
 	bB.DeviceLabel = ""
 	bB.Heartbeat = nil
-	if _, err := store.SaveBatch(ctx, bB, "cn-b", base+100000); err != nil {
+	if _, err := store.SaveBatch(ctx, bB, "cn-b", base+700000); err != nil {
 		t.Fatalf("SaveBatch dev-b b1: %v", err)
 	}
 
@@ -804,9 +804,9 @@ func TestRecordServerCheckinOwnershipAndResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth kid-1: %v", err)
 	}
-	// Expect 3 checkins (1 from SaveBatch and 2 valid pings). The spoofed ping must not exist.
-	if len(checkins) != 3 {
-		t.Fatalf("expected 3 checkins, got %d: %+v", len(checkins), checkins)
+	// Expect 2 checkins (2 valid pings; SaveBatch no longer records server checkins). The spoofed ping must not exist.
+	if len(checkins) != 2 {
+		t.Fatalf("expected 2 checkins, got %d: %+v", len(checkins), checkins)
 	}
 	for _, ck := range checkins {
 		if ck.ClientCertCN == "cn-attacker" {
@@ -850,8 +850,8 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth: %v", err)
 	}
-	if len(hbs) != 1 || len(checkins) != 2 {
-		t.Fatalf("QueryHealth got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
+	if len(hbs) != 1 || len(checkins) != 1 {
+		t.Fatalf("QueryHealth got hbs=%d checkins=%d, want 1 and 1", len(hbs), len(checkins))
 	}
 
 	// Normal profile health query aggregates both devices.
@@ -859,8 +859,8 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryProfileHealth: %v", err)
 	}
-	if len(phbs) != 2 || len(pcheckins) != 3 {
-		t.Fatalf("QueryProfileHealth got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
+	if len(phbs) != 2 || len(pcheckins) != 1 {
+		t.Fatalf("QueryProfileHealth got hbs=%d checkins=%d, want 2 and 1", len(phbs), len(pcheckins))
 	}
 
 	// Boundary clamping: startMs=0 and endMs=math.MaxInt64 must not overflow int64.
@@ -868,15 +868,15 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth MaxInt64: %v", err)
 	}
-	if len(hbs) != 1 || len(checkins) != 2 {
-		t.Fatalf("QueryHealth MaxInt64 got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
+	if len(hbs) != 1 || len(checkins) != 1 {
+		t.Fatalf("QueryHealth MaxInt64 got hbs=%d checkins=%d, want 1 and 1", len(hbs), len(checkins))
 	}
 
 	phbs, pcheckins, err = store.QueryProfileHealth(ctx, "family", 0, math.MaxInt64)
 	if err != nil {
 		t.Fatalf("QueryProfileHealth MaxInt64: %v", err)
 	}
-	if len(phbs) != 2 || len(pcheckins) != 3 {
-		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
+	if len(phbs) != 2 || len(pcheckins) != 1 {
+		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 1", len(phbs), len(pcheckins))
 	}
 }

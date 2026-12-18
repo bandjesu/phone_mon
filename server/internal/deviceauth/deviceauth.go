@@ -15,8 +15,8 @@ import (
 	"strings"
 )
 
-// MaxClockSkewMs bounds how far a signed request timestamp may differ from server time.
-const MaxClockSkewMs = 10 * 60 * 1000
+// MaxClockSkewMs bounds how far a signed request or phone clock may differ from server time (5 minutes).
+const MaxClockSkewMs = 5 * 60 * 1000
 
 // UnlockWindowMs bounds how long a generated settings-unlock QR code remains valid (3 minutes).
 const UnlockWindowMs = 3 * 60 * 1000

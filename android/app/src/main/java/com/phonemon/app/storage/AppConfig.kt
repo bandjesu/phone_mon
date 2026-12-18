@@ -290,6 +290,25 @@ class AppConfig(context: Context) {
         }
     }
 
+    fun loadClockBaseline(): com.phonemon.app.security.ClockJumpDetector.Baseline? {
+        val wall = prefs.getLong(KEY_CLOCK_WALL_MS, 0L)
+        val elapsed = prefs.getLong(KEY_CLOCK_ELAPSED_MS, -1L)
+        val boot = prefs.getInt(KEY_CLOCK_BOOT_COUNT, -1)
+        if (wall <= 0L || elapsed < 0L) return null
+        return com.phonemon.app.security.ClockJumpDetector.Baseline(wall, elapsed, boot)
+    }
+
+    fun saveClockBaseline(baseline: com.phonemon.app.security.ClockJumpDetector.Baseline) {
+        synchronized(configLock) {
+            commitOrThrow(
+                prefs.edit()
+                    .putLong(KEY_CLOCK_WALL_MS, baseline.wallMs)
+                    .putLong(KEY_CLOCK_ELAPSED_MS, baseline.elapsedMs)
+                    .putInt(KEY_CLOCK_BOOT_COUNT, baseline.bootCount)
+            )
+        }
+    }
+
     fun nextSequenceNumber(): Long {
         synchronized(configLock) {
             val next = prefs.getLong(KEY_LAST_SEQ, 0L) + 1L
@@ -458,6 +477,9 @@ class AppConfig(context: Context) {
         private const val KEY_LAST_INTEGRITY_STATUS = "last_integrity_status"
         private const val KEY_PENDING_INTEGRITY_ALERTS = "pending_integrity_alerts"
         private const val KEY_USED_UNLOCK_NONCES = "used_unlock_nonces"
+        private const val KEY_CLOCK_WALL_MS = "clock_baseline_wall_ms"
+        private const val KEY_CLOCK_ELAPSED_MS = "clock_baseline_elapsed_ms"
+        private const val KEY_CLOCK_BOOT_COUNT = "clock_baseline_boot_count"
         private const val MAX_PENDING_ALERTS = 16
         private const val UNLOCK_NONCE_RETENTION_MS = 15L * 60L * 1000L
     }

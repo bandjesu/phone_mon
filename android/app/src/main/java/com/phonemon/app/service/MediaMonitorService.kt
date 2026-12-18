@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
@@ -173,6 +174,10 @@ class MediaMonitorService : NotificationListenerService() {
                     evaluatePlayingPackages()
                 }
 
+                override fun onMetadataChanged(metadata: MediaMetadata?) {
+                    evaluatePlayingPackages()
+                }
+
                 override fun onSessionDestroyed() {
                     controllers.remove(ctrl)?.let { removedCb ->
                         ctrl.unregisterCallback(removedCb)
@@ -187,13 +192,24 @@ class MediaMonitorService : NotificationListenerService() {
     }
 
     private fun evaluatePlayingPackages() {
-        val playing = controllers.keys
-            .filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-            .mapNotNull { it.packageName }
-            .toSet()
+        val playing = mutableMapOf<String, MediaSessionTracker.TrackInfo>()
+        for (ctrl in controllers.keys) {
+            if (ctrl.playbackState?.state != PlaybackState.STATE_PLAYING) continue
+            val pkg = ctrl.packageName ?: continue
+            val meta = ctrl.metadata
+            val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: ""
+            val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_AUTHOR)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+                ?: ""
+            playing[pkg] = MediaSessionTracker.TrackInfo(title = title, artist = artist)
+        }
         val completed = synchronized(trackerLock) {
             if (!::tracker.isInitialized) return
-            tracker.onActivePlayingPackagesChanged(playing, System.currentTimeMillis())
+            tracker.onActiveMediaChanged(playing, System.currentTimeMillis())
         }
         persistAsync(completed)
     }

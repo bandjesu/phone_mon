@@ -63,6 +63,8 @@ object DatabaseIntegrity {
             updateField(md, m.endMs.toString())
             updateField(md, m.screenState)
             updateField(md, m.audioOutput)
+            updateField(md, m.mediaTitle)
+            updateField(md, m.mediaArtist)
         }
 
         updateField(md, "hotspots:${hotspots.size}")
