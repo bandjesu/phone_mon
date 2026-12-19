@@ -174,21 +174,21 @@ func handleIngestPing(
 				return
 			}
 			if store == nil {
-				if strings.TrimSpace(r.Header.Get(headerSignature)) == "" {
-					writeJSONError(w, http.StatusUnauthorized, "request omits a valid device signature")
-					return
-				}
-			} else {
-				seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
-				if errStatus != 0 {
-					writeJSONError(w, errStatus, errMsg)
-					return
-				}
-				signedSeq = seq
-				pairedVerified = true
-				deviceID = sigDevID
-				resolvedDeviceID = sigDevID
+			    // There is no key store to verify against, so a signed ping can never be
+			    // authenticated here. Fail closed instead of accepting any non-empty
+			    // signature header as proof of possession.
+			    writeJSONError(w, http.StatusUnauthorized, "server cannot verify device signatures")
+			    return
 			}
+			seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
+			if errStatus != 0 {
+			    writeJSONError(w, errStatus, errMsg)
+			    return
+			}
+			signedSeq = seq
+			pairedVerified = true
+			deviceID = sigDevID
+			resolvedDeviceID = sigDevID
 		} else if store != nil && resolvedDeviceID != "" {
 			_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
 			if keyErr == nil {
