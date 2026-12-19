@@ -115,13 +115,39 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 func run(args []string, getenv func(string) (string, bool), sigCh <-chan os.Signal) error {
 	return runWithReady(args, getenv, sigCh, nil)
 }
+func warnIfCertHeaderTrustBoundaryIsWeak(cfg serverConfig) {
+	if !cfg.requireCertHeader {
+		return
+	}
+	host, _, err := net.SplitHostPort(cfg.listenAddr)
+	if err != nil {
+		return
+	}
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	ip := net.ParseIP(host)
+	isLoopback := ip != nil && ip.IsLoopback()
+	isLoopbackHostname := strings.EqualFold(host, "localhost")
+	if isLoopback || isLoopbackHostname {
+		return
+	}
+	log.Printf(
+		"WARNING: listening on %s while trusting the %q header for client identity. "+
+			"This header is only trustworthy behind a reverse proxy that strips any "+
+			"client-supplied copy of it before setting the verified mTLS CN. Prefer "+
+			"binding to 127.0.0.1 and placing a proxy in front, or confirm your proxy "+
+			"config clears incoming %q headers before overwriting them.",
+		cfg.listenAddr, cfg.certHeader, cfg.certHeader,
+	)
+}
 
 func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-chan os.Signal, readyCh chan<- string) error {
 	cfg, err := parseConfig(args, getenv, os.Stderr)
 	if err != nil {
 		return err
 	}
-
+	warnIfCertHeaderTrustBoundaryIsWeak(cfg)
 	store, err := storage.OpenSQLite(cfg.dbPath)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
